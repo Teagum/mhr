@@ -6,11 +6,12 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 use mhr::db::config;
+use mhr::time::{Shift, TimeEntries};
 use mhr::users::{validate, Invalid, NewUser, Users};
-use mhr::Db;
+use mhr::{Db, Error};
 
 #[derive(Debug, Parser)]
 #[command(name = "mhr", version, about = "Modular human resource system")]
@@ -28,6 +29,28 @@ enum Command {
     },
     /// Register a new user
     Register,
+
+    /// Start a shift
+    #[command(name = "clockin", alias = "clock-in")]
+    Clockin,
+
+    /// End the current shift
+    #[command(name = "clockout", alias = "clock-out")]
+    Clockout,
+
+    /// Take a break during the current shift
+    Break {
+        #[command(subcommand)]
+        command: BreakCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BreakCommand {
+    /// Begin a break
+    Start,
+    /// Return from a break
+    End,
 }
 
 #[derive(Debug, Subcommand)]
@@ -43,6 +66,9 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Db { command } => run_db(command).await,
         Command::Register => run_register().await,
+        Command::Clockin => run_clockin().await,
+        Command::Clockout => run_clockout().await,
+        Command::Break { command } => run_break(command).await,
     }
 }
 
@@ -189,6 +215,120 @@ where
     }
 }
 
+
+/// Connect, migrate-check, and find who we are recording for -- the opening move of every
+/// command that touches a person's data.
+async fn current_context() -> anyhow::Result<(Db, mhr::users::User)> {
+    let url = config::resolve_url()?;
+    let db = Db::connect(&url)
+        .await
+        .with_context(|| format!("connecting to {}", config::describe(&url)))?;
+    ensure_migrated(&db, &url).await?;
+    let user = Users::new(&db).current().await?;
+    Ok((db, user))
+}
+
+async fn run_clockin() -> anyhow::Result<()> {
+    let (db, user) = current_context().await?;
+    let entry = TimeEntries::new(&db)
+        .clock_in(&user, Utc::now())
+        .await
+        .map_err(explain)?;
+    db.close().await;
+
+    println!("Clocked in at {}.", clock(entry.started_at));
+    Ok(())
+}
+
+async fn run_clockout() -> anyhow::Result<()> {
+    let (db, user) = current_context().await?;
+    let shift = TimeEntries::new(&db)
+        .clock_out(&user, Utc::now())
+        .await
+        .map_err(explain)?;
+    db.close().await;
+
+    let ended = shift.entry.ended_at.expect("a closed shift has an end");
+    println!("Clocked out at {}.", clock(ended));
+    println!("{}", summarise(&shift));
+    Ok(())
+}
+
+async fn run_break(command: BreakCommand) -> anyhow::Result<()> {
+    let (db, user) = current_context().await?;
+    let entries = TimeEntries::new(&db);
+    let now = Utc::now();
+
+    match command {
+        BreakCommand::Start => {
+            let taken = entries.start_break(&user, now).await.map_err(explain)?;
+            db.close().await;
+            println!("Break started at {}.", clock(taken.started_at));
+        }
+        BreakCommand::End => {
+            let taken = entries.end_break(&user, now).await.map_err(explain)?;
+            db.close().await;
+            let ended = taken.ended_at.expect("a closed break has an end");
+            let length = taken.duration().expect("a closed break has a length");
+            println!("Break ended at {}. ({})", clock(ended), humanize(length));
+        }
+    }
+    Ok(())
+}
+
+/// "Worked 8h 18m (30m break)." -- the breaks clause only when there were any.
+fn summarise(shift: &Shift) -> String {
+    let worked = shift.worked().expect("a closed shift has a worked total");
+    let breaks = shift.break_time();
+
+    if breaks.is_zero() {
+        format!("Worked {}.", humanize(worked))
+    } else {
+        format!("Worked {} ({} break).", humanize(worked), humanize(breaks))
+    }
+}
+
+/// Re-render the errors that carry a bare UTC timestamp, so the reader sees their own clock.
+/// The library deliberately does no formatting; this is the front end's half of that.
+fn explain(err: Error) -> anyhow::Error {
+    match err {
+        Error::AlreadyClockedIn { since } => {
+            anyhow::anyhow!("already clocked in since {}", clock(since))
+        }
+        Error::AlreadyOnBreak { since } => {
+            anyhow::anyhow!("already on a break that started at {}", clock(since))
+        }
+        Error::OpenBreak { since } => anyhow::anyhow!(
+            "still on a break that started at {}; run `mhr break end` first",
+            clock(since)
+        ),
+        Error::ClockWentBackwards { since } => anyhow::anyhow!(
+            "the clock now reads earlier than {}, when this started; \
+             check the system time before recording it",
+            clock(since)
+        ),
+        other => other.into(),
+    }
+}
+
+/// A UTC instant as a local wall clock time.
+fn clock(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local).format("%H:%M").to_string()
+}
+
+/// A duration as people say it: "8h 18m", "30m", "8h".
+fn humanize(length: TimeDelta) -> String {
+    let minutes = length.num_minutes();
+    if minutes <= 0 {
+        return "less than a minute".to_string();
+    }
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +379,50 @@ mod tests {
         assert!(shown.contains("cannot be empty"), "no reason given: {shown}");
         assert!(shown.contains("not a date"), "no reason given: {shown}");
         assert!(shown.contains("has no @"), "no reason given: {shown}");
+    }
+
+    #[test]
+    fn durations_read_the_way_people_say_them() {
+        assert_eq!(humanize(TimeDelta::minutes(30)), "30m");
+        assert_eq!(humanize(TimeDelta::hours(8)), "8h");
+        assert_eq!(humanize(TimeDelta::minutes(498)), "8h 18m");
+        assert_eq!(humanize(TimeDelta::seconds(30)), "less than a minute");
+        assert_eq!(humanize(TimeDelta::zero()), "less than a minute");
+    }
+
+    #[test]
+    fn the_summary_mentions_breaks_only_when_there_were_some() {
+        use mhr::time::{Break, TimeEntry};
+
+        let started = NaiveDate::from_ymd_opt(2026, 9, 22)
+            .unwrap()
+            .and_hms_opt(8, 15, 0)
+            .unwrap()
+            .and_utc();
+        let entry = TimeEntry {
+            id: 1,
+            user_id: 1,
+            started_at: started,
+            ended_at: Some(started + TimeDelta::minutes(528)),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let without = Shift { entry: entry.clone(), breaks: vec![] };
+        assert_eq!(summarise(&without), "Worked 8h 48m.");
+
+        let with = Shift {
+            entry,
+            breaks: vec![Break {
+                id: 1,
+                time_entry_id: 1,
+                started_at: started + TimeDelta::hours(4),
+                ended_at: Some(started + TimeDelta::hours(4) + TimeDelta::minutes(30)),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }],
+        };
+        assert_eq!(summarise(&with), "Worked 8h 18m (30m break).");
     }
 
     #[test]

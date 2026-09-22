@@ -1,0 +1,373 @@
+//! Time tracking: shifts, and the breaks taken within them.
+//!
+//! A shift and a break are the same shape -- an interval with an open end -- and the table
+//! behind each enforces "only one open at a time" with a partial unique index. The
+//! repository checks the same thing first, so the message says *since when*; the index is
+//! what makes it true rather than merely likely.
+//!
+//! One invariant lives only here, because no CHECK can reach across tables: a break belongs
+//! inside its shift. [`TimeEntries::start_break`] only ever opens one against the open
+//! shift, and [`TimeEntries::clock_out`] refuses while a break is open, so a break can
+//! neither precede nor outlive the shift it belongs to.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use sqlx::any::AnyRow;
+use sqlx::Row;
+
+use crate::db::Db;
+use crate::error::{Error, Result};
+use crate::users::User;
+
+/// How timestamps are spelled in the database: ISO-8601 UTC, whole seconds.
+pub const ISO_TIMESTAMP: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+/// One shift: clocked in, and eventually clocked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeEntry {
+    pub id: i64,
+    pub user_id: i64,
+    pub started_at: DateTime<Utc>,
+    /// `None` while still clocked in.
+    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One break within a shift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Break {
+    pub id: i64,
+    pub time_entry_id: i64,
+    pub started_at: DateTime<Utc>,
+    /// `None` while still on the break.
+    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+macro_rules! interval {
+    ($t:ty) => {
+        impl $t {
+            /// Still running.
+            pub fn is_open(&self) -> bool {
+                self.ended_at.is_none()
+            }
+
+            /// How long it lasted, or `None` while still running.
+            pub fn duration(&self) -> Option<TimeDelta> {
+                self.ended_at.map(|end| end - self.started_at)
+            }
+        }
+    };
+}
+interval!(TimeEntry);
+interval!(Break);
+
+/// A shift together with the breaks taken during it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shift {
+    pub entry: TimeEntry,
+    /// Oldest first.
+    pub breaks: Vec<Break>,
+}
+
+impl Shift {
+    /// Total time spent on completed breaks.
+    pub fn break_time(&self) -> TimeDelta {
+        self.breaks
+            .iter()
+            .filter_map(Break::duration)
+            .fold(TimeDelta::zero(), |total, d| total + d)
+    }
+
+    /// Time actually worked: the shift less its breaks. `None` while the shift is open.
+    pub fn worked(&self) -> Option<TimeDelta> {
+        self.entry.duration().map(|total| total - self.break_time())
+    }
+
+    /// The break still running, if any.
+    pub fn open_break(&self) -> Option<&Break> {
+        self.breaks.iter().find(|b| b.is_open())
+    }
+}
+
+/// Shifts and breaks for a user.
+pub struct TimeEntries<'a> {
+    db: &'a Db,
+}
+
+impl<'a> TimeEntries<'a> {
+    pub fn new(db: &'a Db) -> Self {
+        Self { db }
+    }
+
+    /// Start a shift.
+    pub async fn clock_in(&self, user: &User, now: DateTime<Utc>) -> Result<TimeEntry> {
+        if let Some(open) = self.open_entry(user).await? {
+            return Err(Error::AlreadyClockedIn {
+                since: open.started_at,
+            });
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO time_entries (user_id, started_at) VALUES ($1, $2) \
+             RETURNING id, user_id, started_at, ended_at, created_at, updated_at",
+        )
+        .bind(user.id)
+        .bind(format_timestamp(now))
+        .fetch_one(self.db.pool())
+        .await?;
+
+        to_entry(&row)
+    }
+
+    /// End the open shift, returning it with its breaks.
+    pub async fn clock_out(&self, user: &User, now: DateTime<Utc>) -> Result<Shift> {
+        let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
+
+        if let Some(open_break) = self.open_break(open.id).await? {
+            return Err(Error::OpenBreak {
+                since: open_break.started_at,
+            });
+        }
+        guard_clock(now, open.started_at)?;
+
+        let row = sqlx::query(
+            "UPDATE time_entries SET ended_at = $1, updated_at = $1 \
+             WHERE id = $2 AND ended_at IS NULL \
+             RETURNING id, user_id, started_at, ended_at, created_at, updated_at",
+        )
+        .bind(format_timestamp(now))
+        .bind(open.id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or(Error::NotClockedIn)?;
+
+        let entry = to_entry(&row)?;
+        let breaks = self.breaks_for(entry.id).await?;
+        Ok(Shift { entry, breaks })
+    }
+
+    /// Begin a break within the open shift.
+    pub async fn start_break(&self, user: &User, now: DateTime<Utc>) -> Result<Break> {
+        let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
+
+        if let Some(running) = self.open_break(open.id).await? {
+            return Err(Error::AlreadyOnBreak {
+                since: running.started_at,
+            });
+        }
+
+        let row = sqlx::query(
+            "INSERT INTO breaks (time_entry_id, started_at) VALUES ($1, $2) \
+             RETURNING id, time_entry_id, started_at, ended_at, created_at, updated_at",
+        )
+        .bind(open.id)
+        .bind(format_timestamp(now))
+        .fetch_one(self.db.pool())
+        .await?;
+
+        to_break(&row)
+    }
+
+    /// End the running break.
+    pub async fn end_break(&self, user: &User, now: DateTime<Utc>) -> Result<Break> {
+        let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
+        let running = self.open_break(open.id).await?.ok_or(Error::NotOnBreak)?;
+        guard_clock(now, running.started_at)?;
+
+        let row = sqlx::query(
+            "UPDATE breaks SET ended_at = $1, updated_at = $1 \
+             WHERE time_entry_id = $2 AND ended_at IS NULL \
+             RETURNING id, time_entry_id, started_at, ended_at, created_at, updated_at",
+        )
+        .bind(format_timestamp(now))
+        .bind(open.id)
+        .fetch_optional(self.db.pool())
+        .await?
+        .ok_or(Error::NotOnBreak)?;
+
+        to_break(&row)
+    }
+
+    /// The user's open shift, if they are clocked in.
+    pub async fn open_entry(&self, user: &User) -> Result<Option<TimeEntry>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, started_at, ended_at, created_at, updated_at \
+             FROM time_entries WHERE user_id = $1 AND ended_at IS NULL",
+        )
+        .bind(user.id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        row.as_ref().map(to_entry).transpose()
+    }
+
+    /// The user's open shift together with its breaks, if they are clocked in.
+    pub async fn open_shift(&self, user: &User) -> Result<Option<Shift>> {
+        let Some(entry) = self.open_entry(user).await? else {
+            return Ok(None);
+        };
+        let breaks = self.breaks_for(entry.id).await?;
+        Ok(Some(Shift { entry, breaks }))
+    }
+
+    async fn open_break(&self, time_entry_id: i64) -> Result<Option<Break>> {
+        let row = sqlx::query(
+            "SELECT id, time_entry_id, started_at, ended_at, created_at, updated_at \
+             FROM breaks WHERE time_entry_id = $1 AND ended_at IS NULL",
+        )
+        .bind(time_entry_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        row.as_ref().map(to_break).transpose()
+    }
+
+    async fn breaks_for(&self, time_entry_id: i64) -> Result<Vec<Break>> {
+        let rows = sqlx::query(
+            "SELECT id, time_entry_id, started_at, ended_at, created_at, updated_at \
+             FROM breaks WHERE time_entry_id = $1 ORDER BY started_at, id",
+        )
+        .bind(time_entry_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        rows.iter().map(to_break).collect()
+    }
+}
+
+/// Refuse to close an interval at a moment before it opened.
+///
+/// The CHECK constraints would catch this anyway, but as raw SQL error text. It happens when
+/// the system clock is corrected backwards mid-shift, which is nobody's mistake and deserves
+/// a sentence that says so.
+fn guard_clock(now: DateTime<Utc>, started_at: DateTime<Utc>) -> Result<()> {
+    if now < started_at {
+        return Err(Error::ClockWentBackwards { since: started_at });
+    }
+    Ok(())
+}
+
+/// Written with an explicit format string so the `Z` suffix matches what the CHECK
+/// constraints expect; chrono's `to_rfc3339` would emit `+00:00` instead.
+fn format_timestamp(at: DateTime<Utc>) -> String {
+    at.format(ISO_TIMESTAMP).to_string()
+}
+
+/// Read back with the RFC 3339 parser, which accepts that spelling and reports better
+/// errors than a format string would. The asymmetry with `format_timestamp` is deliberate.
+fn parse_timestamp(field: &str, raw: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|at| at.with_timezone(&Utc))
+        .map_err(|e| Error::StoredData(format!("{field} '{raw}' is not a timestamp: {e}")))
+}
+
+fn parse_optional(field: &str, raw: Option<String>) -> Result<Option<DateTime<Utc>>> {
+    raw.map(|value| parse_timestamp(field, &value)).transpose()
+}
+
+fn to_entry(row: &AnyRow) -> Result<TimeEntry> {
+    Ok(TimeEntry {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        started_at: parse_timestamp("started_at", &row.try_get::<String, _>("started_at")?)?,
+        ended_at: parse_optional("ended_at", row.try_get("ended_at")?)?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn to_break(row: &AnyRow) -> Result<Break> {
+    Ok(Break {
+        id: row.try_get("id")?,
+        time_entry_id: row.try_get("time_entry_id")?,
+        started_at: parse_timestamp("started_at", &row.try_get::<String, _>("started_at")?)?,
+        ended_at: parse_optional("ended_at", row.try_get("ended_at")?)?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
+        chrono::NaiveDate::from_ymd_opt(2026, 9, 22)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap()
+            .and_utc()
+    }
+
+    fn entry(started: DateTime<Utc>, ended: Option<DateTime<Utc>>) -> TimeEntry {
+        TimeEntry {
+            id: 1,
+            user_id: 1,
+            started_at: started,
+            ended_at: ended,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn taken(started: DateTime<Utc>, ended: Option<DateTime<Utc>>) -> Break {
+        Break {
+            id: 1,
+            time_entry_id: 1,
+            started_at: started,
+            ended_at: ended,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_interval_is_open_until_it_ends() {
+        let open = entry(at(8, 15), None);
+        assert!(open.is_open());
+        assert_eq!(open.duration(), None);
+
+        let closed = entry(at(8, 15), Some(at(17, 3)));
+        assert!(!closed.is_open());
+        assert_eq!(closed.duration(), Some(TimeDelta::minutes(528)));
+    }
+
+    #[test]
+    fn worked_time_is_the_shift_less_its_breaks() {
+        let shift = Shift {
+            entry: entry(at(8, 15), Some(at(17, 3))),
+            breaks: vec![
+                taken(at(10, 0), Some(at(10, 15))),
+                taken(at(12, 30), Some(at(13, 0))),
+            ],
+        };
+
+        assert_eq!(shift.break_time(), TimeDelta::minutes(45));
+        assert_eq!(shift.worked(), Some(TimeDelta::minutes(528 - 45)));
+        assert_eq!(shift.open_break(), None);
+    }
+
+    #[test]
+    fn an_open_shift_has_no_worked_total_and_open_breaks_do_not_count() {
+        let shift = Shift {
+            entry: entry(at(8, 15), None),
+            breaks: vec![taken(at(12, 30), None)],
+        };
+
+        assert_eq!(shift.worked(), None);
+        assert_eq!(shift.break_time(), TimeDelta::zero(), "an unfinished break has no length yet");
+        assert_eq!(shift.open_break().map(|b| b.started_at), Some(at(12, 30)));
+    }
+
+    #[test]
+    fn a_shift_without_breaks_is_worked_in_full() {
+        let shift = Shift {
+            entry: entry(at(8, 15), Some(at(17, 3))),
+            breaks: vec![],
+        };
+        assert_eq!(shift.break_time(), TimeDelta::zero());
+        assert_eq!(shift.worked(), Some(TimeDelta::minutes(528)));
+    }
+}

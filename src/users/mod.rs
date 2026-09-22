@@ -113,6 +113,30 @@ impl<'a> Users<'a> {
         to_user(&row)
     }
 
+    /// The user to record data for.
+    ///
+    /// mhr has no login yet, so the current user is simply the one registered user. This is
+    /// the single place that decides: when authentication arrives, a session lookup replaces
+    /// this query and nothing else in the codebase changes.
+    ///
+    /// Being ambiguous is an error rather than a guess -- picking one of several silently
+    /// would file somebody's hours under the wrong name.
+    pub async fn current(&self) -> Result<User> {
+        let rows = sqlx::query(
+            "SELECT id, given_name, family_name, date_of_birth, personnel_number, email, \
+                    phone, created_at, updated_at \
+             FROM users ORDER BY id LIMIT 2",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+
+        match rows.as_slice() {
+            [] => Err(Error::NoCurrentUser),
+            [only] => to_user(only),
+            _ => Err(Error::AmbiguousCurrentUser),
+        }
+    }
+
     /// The user with this personnel number, if there is one.
     pub async fn find_by_personnel_number(&self, personnel_number: &str) -> Result<Option<User>> {
         let row = sqlx::query(

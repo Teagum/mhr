@@ -146,3 +146,47 @@ async fn schema_checks_still_backstop_a_hand_built_user() {
     );
     assert!(err.to_string().contains("given_name"), "got: {err}");
 }
+
+/// `Users::current()` is the stand-in for authentication: the current user is the only
+/// registered user. These pin the behaviour a session lookup will have to preserve.
+#[tokio::test]
+async fn there_is_no_current_user_until_somebody_registers() {
+    let t = TestDb::migrated().await;
+    let err = Users::new(&t.db)
+        .current()
+        .await
+        .expect_err("nobody is registered");
+
+    assert!(matches!(err, Error::NoCurrentUser), "got: {err}");
+    assert!(
+        err.to_string().contains("mhr register"),
+        "the message should say how to fix it: {err}"
+    );
+}
+
+#[tokio::test]
+async fn the_single_registered_user_is_the_current_one() {
+    let t = TestDb::migrated().await;
+    let users = Users::new(&t.db);
+    let registered = users.insert(&max()).await.expect("register");
+
+    assert_eq!(users.current().await.expect("current"), registered);
+}
+
+#[tokio::test]
+async fn several_registered_users_is_an_error_rather_than_a_guess() {
+    let t = TestDb::migrated().await;
+    let users = Users::new(&t.db);
+    users.insert(&max()).await.expect("first");
+    users
+        .insert(&NewUser {
+            personnel_number: "P-0002".into(),
+            email: "eva@example.de".into(),
+            ..max()
+        })
+        .await
+        .expect("second");
+
+    let err = users.current().await.expect_err("ambiguous");
+    assert!(matches!(err, Error::AmbiguousCurrentUser), "got: {err}");
+}
