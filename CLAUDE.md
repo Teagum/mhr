@@ -5,8 +5,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `mhr` is a modular human resource system. Each functional area is one CLI subcommand
-(`mhr <module>`) backed by a module in the library. Only the database foundation and the
-`users` schema exist so far; `mhr register` is a stub.
+(`mhr <module>`) backed by a module in the library. `mhr register` and time tracking
+(`clockin` / `clockout` / `break start` / `break end`) work; `mhr db migrate` / `db info`
+manage the schema.
+
+There is no authentication. `Users::current()` stands in for it and returns the single
+registered user, erroring rather than guessing if there are none or several. It is the only
+place that decides who data is recorded for — keep it that way, so login is a local change.
 
 ## Commands
 
@@ -21,6 +26,9 @@ cargo test --lib redacts_only_the_password   # a single unit test
 
 cargo run -- db migrate    # apply pending migrations
 cargo run -- db info       # resolved database target + migration state
+cargo run -- register      # interactive; answers can be piped in for a quick check
+cargo run -- clockin       # also: clockout, break start, break end, shift
+cargo run -- clockin -t 08:15   # backdate the start to a time earlier today
 ```
 
 Point the CLI at a throwaway database instead of the real one:
@@ -47,11 +55,19 @@ created separately by `prepare_location`.
 Migrations in `migrations/` are embedded at compile time via `sqlx::migrate!`. `Db::connect`
 deliberately does *not* auto-migrate; `mhr db migrate` is an explicit step.
 
+`src/users/` is the pattern for a module: domain types, a `validate` submodule of per-field
+validators returning messages meant to be shown to a person, and a `Users` repository over
+`Db::pool()`. Validation is the first line of defence and the CHECK constraints are the
+backstop — `NewUser` has public fields, so the table is what makes invalid data impossible.
+
+Prompting lives in `src/main.rs` but is generic over `BufRead`/`Write`, so the forms are
+unit-tested against a `Cursor` rather than a terminal.
+
 ### Adding a module
 
-Add `src/<module>/` with domain types and a repository over `Db::pool()`, export it from
-`src/lib.rs`, and add one variant to the `Command` enum in `src/main.rs`. Schema changes are
-a new numbered file in `migrations/`.
+Add `src/<module>/` shaped like `src/users/`, export it from `src/lib.rs`, and add one
+variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbered file in
+`migrations/`. A command that writes should call `ensure_migrated` before prompting.
 
 ## Constraints that are easy to violate
 
@@ -79,6 +95,9 @@ a new numbered file in `migrations/`.
   does reject a BLOB there.
 - sqlx checksums applied migrations. Once a migration has run against any database you care
   about, add a new file rather than editing it.
+- A CHECK cannot reference another table, and a trigger would not survive the move to
+  Postgres. Cross-table invariants (a break lying inside its shift) hold by construction in
+  the repository instead, and the tests pin them.
 
 ## Schema conventions
 
@@ -89,6 +108,19 @@ a new numbered file in `migrations/`.
   application-layer responsibility. Internal spaces are fine.
 - Optional columns represent absence as `NULL` and only `NULL` — never `''` or whitespace,
   which the CHECK rejects. Reads are `Option<T>`; prompts map an empty answer to `None`.
+- Open-ended intervals (a running shift, a running break) are a `started_at` plus a nullable
+  `ended_at`, with a partial unique index — `UNIQUE(owner) WHERE ended_at IS NULL` — making
+  "only one open at a time" a database rule. Both SQLite and Postgres support that form.
+- A `Shift`'s totals (`elapsed`, `break_time`, `worked`) all take the moment to count up to
+  and measure to the shift's own end when it has one, so a single call is correct for both a
+  finished shift and one still running -- including a break that is running right now.
+- Domain timestamps are supplied by the application so tests can control the clock;
+  `created_at`/`updated_at` keep their SQL defaults as row bookkeeping. Store UTC, display
+  local — the library never formats a time, the binary always does.
+- Turning a wall-clock time the user typed into an instant goes through
+  `time::local_datetime`, never `and_utc()` or a bare `from_local_datetime().unwrap()`: one
+  local hour a year happens twice and one never happens, and it returns a `Result` for
+  exactly that reason.
 - Timestamps are ISO-8601 UTC text with column defaults on insert. `updated_at` is set
   explicitly by the repository, not by a trigger, because a trigger would have to be rewritten
   as a `plpgsql` function on Postgres.

@@ -25,16 +25,24 @@ rather than a rewrite of every query site.
 
 ## Status
 
-Early. What exists so far is the foundation the rest will sit on:
+Early. Two modules work end to end:
 
-- the library/binary split and the portable database layer
-- versioned, embedded schema migrations
-- the `users` table
+- **`mhr register`** — prompts for first name, surname, date of birth, personnel number,
+  email address and phone number, and writes a row to the `users` table. The phone number is
+  optional; every other field is required. Each answer is checked as it is given, so a typo
+  costs one line rather than the whole form.
+- **`mhr clockin` / `mhr clockout`**, with `mhr break start` / `mhr break end` — records
+  shifts and the breaks taken during them, and reports the time actually worked. If you
+  forgot to clock in, `mhr clockin -t 08:15` backdates the start to that time today.
+  **`mhr shift`** shows the shift in progress: when it started, the breaks so far, and how
+  long you have been on it.
 
-The first functional module is user registration. `mhr register` will prompt for name,
-surname, date of birth, personnel number, email address and phone number, and write a row to
-the `users` table. The phone number is optional; every other field is required. The command
-is currently a stub — the schema it writes into is in place, the prompt is not.
+Underneath them sit the library/binary split, the portable database layer, versioned embedded
+migrations, and the `users`, `time_entries` and `breaks` tables.
+
+There is no login yet. mhr assumes **one registered user** and records everything against
+them; if a second person is registered, the commands stop rather than guess. That assumption
+lives in exactly one function, so adding authentication later is a local change.
 
 ## Getting started
 
@@ -44,8 +52,18 @@ install.
 ```bash
 cargo build
 cargo run -- db migrate    # create the database and apply the schema
+cargo run -- register      # register a person
+cargo run -- clockin       # start a shift (or `-t 08:15` if you forgot earlier)
+cargo run -- break start   # ...and pause it
+cargo run -- break end
+cargo run -- shift         # where the current shift stands
+cargo run -- clockout      # Worked 7h 15m (45m break).
 cargo run -- db info       # show where the database lives and its migration state
 ```
+
+Dates may be entered as `1990-05-17` or `17.05.1990`; both are stored in ISO form. Leave the
+phone number blank if there isn't one. `--time` takes a 24-hour `HH:MM` in your local
+timezone and only accepts a time that has already passed today.
 
 ## Configuration
 
