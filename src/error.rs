@@ -14,6 +14,19 @@ pub enum Error {
     /// The database location could not be determined or prepared.
     #[error("configuration error: {0}")]
     Config(String),
+
+    /// A uniqueness constraint rejected the write.
+    #[error("{field} {value} is already registered")]
+    Conflict {
+        /// Human-readable field name, e.g. "personnel number".
+        field: &'static str,
+        value: String,
+    },
+
+    /// A stored value could not be interpreted -- schema drift, or data written by
+    /// something other than this application.
+    #[error("unreadable stored data: {0}")]
+    StoredData(String),
 }
 
 /// Shorthand for results carrying [`Error`].
