@@ -72,17 +72,30 @@ pub struct Shift {
 }
 
 impl Shift {
-    /// Total time spent on completed breaks.
-    pub fn break_time(&self) -> TimeDelta {
+    /// The moment this shift stops accruing time: when it ended, or `now` while it is still
+    /// open. Every total below is measured up to this point, so the same call works for a
+    /// finished shift and a running one.
+    fn counted_to(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.entry.ended_at.unwrap_or(now)
+    }
+
+    /// Wall time since the shift began, breaks included.
+    pub fn elapsed(&self, now: DateTime<Utc>) -> TimeDelta {
+        self.counted_to(now) - self.entry.started_at
+    }
+
+    /// Time spent on breaks: completed ones in full, plus a running one up to now.
+    pub fn break_time(&self, now: DateTime<Utc>) -> TimeDelta {
+        let until = self.counted_to(now);
         self.breaks
             .iter()
-            .filter_map(Break::duration)
+            .map(|taken| taken.ended_at.unwrap_or(until) - taken.started_at)
             .fold(TimeDelta::zero(), |total, d| total + d)
     }
 
-    /// Time actually worked: the shift less its breaks. `None` while the shift is open.
-    pub fn worked(&self) -> Option<TimeDelta> {
-        self.entry.duration().map(|total| total - self.break_time())
+    /// Time actually worked: the shift less its breaks.
+    pub fn worked(&self, now: DateTime<Utc>) -> TimeDelta {
+        self.elapsed(now) - self.break_time(now)
     }
 
     /// The break still running, if any.
@@ -413,21 +426,41 @@ mod tests {
             ],
         };
 
-        assert_eq!(shift.break_time(), TimeDelta::minutes(45));
-        assert_eq!(shift.worked(), Some(TimeDelta::minutes(528 - 45)));
+        // Closed, so `now` is ignored: the totals are measured to the shift's own end.
+        let irrelevant = at(23, 59);
+        assert_eq!(shift.elapsed(irrelevant), TimeDelta::minutes(528));
+        assert_eq!(shift.break_time(irrelevant), TimeDelta::minutes(45));
+        assert_eq!(shift.worked(irrelevant), TimeDelta::minutes(528 - 45));
         assert_eq!(shift.open_break(), None);
     }
 
     #[test]
-    fn an_open_shift_has_no_worked_total_and_open_breaks_do_not_count() {
+    fn an_open_shift_counts_up_to_now_including_a_running_break() {
         let shift = Shift {
             entry: entry(at(8, 15), None),
-            breaks: vec![taken(at(12, 30), None)],
+            breaks: vec![
+                taken(at(10, 0), Some(at(10, 15))),
+                taken(at(12, 30), None),
+            ],
         };
+        let now = at(13, 0);
 
-        assert_eq!(shift.worked(), None);
-        assert_eq!(shift.break_time(), TimeDelta::zero(), "an unfinished break has no length yet");
+        assert_eq!(shift.elapsed(now), TimeDelta::minutes(285));
+        assert_eq!(
+            shift.break_time(now),
+            TimeDelta::minutes(45),
+            "15m finished plus 30m of the break still running"
+        );
+        assert_eq!(shift.worked(now), TimeDelta::minutes(285 - 45));
         assert_eq!(shift.open_break().map(|b| b.started_at), Some(at(12, 30)));
+    }
+
+    #[test]
+    fn an_open_shift_grows_as_time_passes() {
+        let shift = Shift { entry: entry(at(8, 15), None), breaks: vec![] };
+
+        assert_eq!(shift.worked(at(9, 15)), TimeDelta::hours(1));
+        assert_eq!(shift.worked(at(10, 15)), TimeDelta::hours(2));
     }
 
     #[test]
@@ -436,7 +469,7 @@ mod tests {
             entry: entry(at(8, 15), Some(at(17, 3))),
             breaks: vec![],
         };
-        assert_eq!(shift.break_time(), TimeDelta::zero());
-        assert_eq!(shift.worked(), Some(TimeDelta::minutes(528)));
+        assert_eq!(shift.break_time(at(23, 59)), TimeDelta::zero());
+        assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528));
     }
 }

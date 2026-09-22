@@ -86,8 +86,8 @@ async fn clocking_out_closes_the_shift_and_reports_the_time_worked() {
 
     let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
     assert_eq!(shift.entry.ended_at, Some(at(17, 3)));
-    assert_eq!(shift.worked(), Some(TimeDelta::minutes(528)));
-    assert_eq!(shift.break_time(), TimeDelta::zero());
+    assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528));
+    assert_eq!(shift.break_time(at(23, 59)), TimeDelta::zero());
     assert_eq!(entries.open_entry(&user).await.expect("query"), None);
 }
 
@@ -117,8 +117,8 @@ async fn breaks_are_subtracted_from_the_time_worked() {
     let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
 
     assert_eq!(shift.breaks.len(), 2, "a shift may have several breaks");
-    assert_eq!(shift.break_time(), TimeDelta::minutes(45));
-    assert_eq!(shift.worked(), Some(TimeDelta::minutes(528 - 45)));
+    assert_eq!(shift.break_time(at(23, 59)), TimeDelta::minutes(45));
+    assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528 - 45));
     assert_eq!(shift.open_break(), None);
 }
 
@@ -161,7 +161,7 @@ async fn clocking_out_is_refused_while_a_break_is_open() {
     assert!(entries.open_entry(&user).await.expect("query").is_some());
     entries.end_break(&user, at(13, 0)).await.expect("back");
     let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
-    assert_eq!(shift.worked(), Some(TimeDelta::minutes(528 - 30)));
+    assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528 - 30));
 }
 
 #[tokio::test]

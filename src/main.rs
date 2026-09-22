@@ -42,6 +42,9 @@ enum Command {
     #[command(name = "clockout", alias = "clock-out")]
     Clockout,
 
+    /// Show the shift in progress
+    Shift,
+
     /// Take a break during the current shift
     Break {
         #[command(subcommand)]
@@ -72,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Register => run_register().await,
         Command::Clockin { time } => run_clockin(time).await,
         Command::Clockout => run_clockout().await,
+        Command::Shift => run_shift().await,
         Command::Break { command } => run_break(command).await,
     }
 }
@@ -219,7 +223,6 @@ where
     }
 }
 
-
 /// Connect, migrate-check, and find who we are recording for -- the opening move of every
 /// command that touches a person's data.
 async fn current_context() -> anyhow::Result<(Db, mhr::users::User)> {
@@ -283,7 +286,7 @@ async fn run_clockout() -> anyhow::Result<()> {
 
     let ended = shift.entry.ended_at.expect("a closed shift has an end");
     println!("Clocked out at {}.", clock(ended));
-    println!("{}", summarise(&shift));
+    println!("{}", summarise(&shift, Utc::now()));
     Ok(())
 }
 
@@ -309,15 +312,66 @@ async fn run_break(command: BreakCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_shift() -> anyhow::Result<()> {
+    let (db, user) = current_context().await?;
+    let shift = TimeEntries::new(&db).open_shift(&user).await?;
+    db.close().await;
+
+    // Asking and finding nothing is an answer, not a failure: exit 0 either way.
+    match shift {
+        None => println!("Not clocked in."),
+        Some(shift) => print!("{}", describe(&shift, Utc::now())),
+    }
+    Ok(())
+}
+
+/// The full picture of a shift in progress.
+fn describe(shift: &Shift, now: DateTime<Utc>) -> String {
+    let mut out = format!("Clocked in at {}.\n", clock(shift.entry.started_at));
+
+    if !shift.breaks.is_empty() {
+        out.push_str("\nBreaks:\n");
+        for taken in &shift.breaks {
+            let (end, length) = match taken.ended_at {
+                Some(end) => (clock(end), end - taken.started_at),
+                None => ("ongoing".to_string(), now - taken.started_at),
+            };
+            out.push_str(&format!(
+                "  {} - {:<7}  {}\n",
+                clock(taken.started_at),
+                end,
+                humanize(length)
+            ));
+        }
+    }
+
+    let breaks = shift.break_time(now);
+    out.push('\n');
+    if breaks.is_zero() {
+        out.push_str(&format!("On shift {}.\n", humanize(shift.elapsed(now))));
+    } else {
+        out.push_str(&format!(
+            "On shift {}, worked {} ({} break).\n",
+            humanize(shift.elapsed(now)),
+            humanize(shift.worked(now)),
+            humanize(breaks)
+        ));
+    }
+    out
+}
+
 /// "Worked 8h 18m (30m break)." -- the breaks clause only when there were any.
-fn summarise(shift: &Shift) -> String {
-    let worked = shift.worked().expect("a closed shift has a worked total");
-    let breaks = shift.break_time();
+fn summarise(shift: &Shift, now: DateTime<Utc>) -> String {
+    let breaks = shift.break_time(now);
 
     if breaks.is_zero() {
-        format!("Worked {}.", humanize(worked))
+        format!("Worked {}.", humanize(shift.worked(now)))
     } else {
-        format!("Worked {} ({} break).", humanize(worked), humanize(breaks))
+        format!(
+            "Worked {} ({} break).",
+            humanize(shift.worked(now)),
+            humanize(breaks)
+        )
     }
 }
 
@@ -434,6 +488,93 @@ mod tests {
         }
     }
 
+    /// A break as `(start, end)` in (hour, minute); `None` end means still running.
+    type BreakSpec = ((u32, u32), Option<(u32, u32)>);
+
+    /// Build an open shift from wall-clock hours and minutes, interpreted as UTC. The
+    /// rendered local times therefore move with the test machine's timezone, so these
+    /// assert on structure and durations rather than on clock text.
+    fn shift_at(started: (u32, u32), breaks: &[BreakSpec]) -> Shift {
+        use mhr::time::{Break, TimeEntry};
+
+        let stamp = |(h, m): (u32, u32)| {
+            NaiveDate::from_ymd_opt(2026, 9, 22)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_utc()
+        };
+
+        Shift {
+            entry: TimeEntry {
+                id: 1,
+                user_id: 1,
+                started_at: stamp(started),
+                ended_at: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            breaks: breaks
+                .iter()
+                .enumerate()
+                .map(|(i, (from, to))| Break {
+                    id: i as i64 + 1,
+                    time_entry_id: 1,
+                    started_at: stamp(*from),
+                    ended_at: to.map(stamp),
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn now_at(h: u32, m: u32) -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(2026, 9, 22)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_utc()
+    }
+
+    #[test]
+    fn a_shift_without_breaks_reports_only_how_long_it_has_run() {
+        let shown = describe(&shift_at((8, 15), &[]), now_at(11, 35));
+
+        assert!(shown.starts_with("Clocked in at "), "got: {shown}");
+        assert!(shown.contains("On shift 3h 20m."), "got: {shown}");
+        assert!(!shown.contains("Breaks:"), "no breaks, no section: {shown}");
+        assert!(!shown.contains("break)"), "worked equals elapsed, so do not repeat it");
+    }
+
+    #[test]
+    fn a_shift_lists_its_breaks_and_nets_them_off() {
+        let shift = shift_at((8, 15), &[((10, 0), Some((10, 15))), ((12, 30), Some((13, 0)))]);
+        let shown = describe(&shift, now_at(17, 3));
+
+        assert!(shown.contains("Breaks:"), "got: {shown}");
+        assert_eq!(shown.matches(" - ").count(), 2, "one line per break: {shown}");
+        assert!(shown.contains("15m"), "got: {shown}");
+        assert!(shown.contains("30m"), "got: {shown}");
+        assert!(
+            shown.contains("On shift 8h 48m, worked 8h 3m (45m break)."),
+            "got: {shown}"
+        );
+    }
+
+    #[test]
+    fn a_break_in_progress_is_marked_and_counted_up_to_now() {
+        let shift = shift_at((8, 15), &[((10, 0), Some((10, 15))), ((12, 30), None)]);
+        let shown = describe(&shift, now_at(13, 0));
+
+        assert!(shown.contains("ongoing"), "the running break is marked: {shown}");
+        // 15m finished + 30m still running.
+        assert!(
+            shown.contains("On shift 4h 45m, worked 4h (45m break)."),
+            "got: {shown}"
+        );
+    }
+
     #[test]
     fn durations_read_the_way_people_say_them() {
         assert_eq!(humanize(TimeDelta::minutes(30)), "30m");
@@ -461,8 +602,9 @@ mod tests {
             updated_at: String::new(),
         };
 
+        let later = started + TimeDelta::hours(24);
         let without = Shift { entry: entry.clone(), breaks: vec![] };
-        assert_eq!(summarise(&without), "Worked 8h 48m.");
+        assert_eq!(summarise(&without, later), "Worked 8h 48m.");
 
         let with = Shift {
             entry,
@@ -475,7 +617,7 @@ mod tests {
                 updated_at: String::new(),
             }],
         };
-        assert_eq!(summarise(&with), "Worked 8h 18m (30m break).");
+        assert_eq!(summarise(&with, later), "Worked 8h 18m (30m break).");
     }
 
     #[test]
