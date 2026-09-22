@@ -1,0 +1,22 @@
+[package]
+name = "mhr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+sqlx = { version = "0.9", default-features = false, features = [
+    "any",
+    "sqlite",
+    "migrate",
+    "macros",
+    "derive",
+    "runtime-tokio",
+] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[dev-dependencies]
+tempfile = "3"
