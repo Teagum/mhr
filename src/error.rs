@@ -1,6 +1,6 @@
 //! The library's error type.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
 /// Anything that can go wrong inside the mhr library.
 ///
@@ -60,6 +60,10 @@ pub enum Error {
     /// Clocking out while a break is still open.
     #[error("still on a break that started at {since}")]
     OpenBreak { since: DateTime<Utc> },
+
+    /// A local wall-clock time that never happened, because the clocks went forward over it.
+    #[error("{time} did not happen on {date}: the clocks went forward over it")]
+    ImpossibleLocalTime { date: NaiveDate, time: NaiveTime },
 
     /// The clock now reads earlier than when the shift or break began, so closing it would
     /// store an interval that ends before it starts. Usually a clock correction (NTP,

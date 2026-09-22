@@ -6,10 +6,10 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
-use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 use mhr::db::config;
-use mhr::time::{Shift, TimeEntries};
+use mhr::time::{local_datetime, Shift, TimeEntries};
 use mhr::users::{validate, Invalid, NewUser, Users};
 use mhr::{Db, Error};
 
@@ -32,7 +32,11 @@ enum Command {
 
     /// Start a shift
     #[command(name = "clockin", alias = "clock-in")]
-    Clockin,
+    Clockin {
+        /// Start the shift at this time today instead of now, as 24-hour HH:MM (e.g. 08:15)
+        #[arg(short, long, value_parser = parse_clock_time)]
+        time: Option<NaiveTime>,
+    },
 
     /// End the current shift
     #[command(name = "clockout", alias = "clock-out")]
@@ -66,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Db { command } => run_db(command).await,
         Command::Register => run_register().await,
-        Command::Clockin => run_clockin().await,
+        Command::Clockin { time } => run_clockin(time).await,
         Command::Clockout => run_clockout().await,
         Command::Break { command } => run_break(command).await,
     }
@@ -228,16 +232,45 @@ async fn current_context() -> anyhow::Result<(Db, mhr::users::User)> {
     Ok((db, user))
 }
 
-async fn run_clockin() -> anyhow::Result<()> {
+async fn run_clockin(time: Option<NaiveTime>) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
+    let started = match time {
+        None => Utc::now(),
+        Some(time) => backdate(time)?,
+    };
+
     let entry = TimeEntries::new(&db)
-        .clock_in(&user, Utc::now())
+        .clock_in(&user, started)
         .await
         .map_err(explain)?;
     db.close().await;
 
     println!("Clocked in at {}.", clock(entry.started_at));
     Ok(())
+}
+
+/// Resolve `--time HH:MM` against today's local date.
+///
+/// A time still to come is refused: it is almost always a typo, and recording one would make
+/// the eventual clock-out land before the clock-in, which the schema rejects with a far worse
+/// message than this one.
+fn backdate(time: NaiveTime) -> anyhow::Result<DateTime<Utc>> {
+    let today = Local::now().date_naive();
+    let started = local_datetime(today, time, &Local)?;
+
+    anyhow::ensure!(
+        started <= Utc::now(),
+        "{} is still to come today; `clockin --time` records a time that has already passed",
+        time.format("%H:%M")
+    );
+    Ok(started)
+}
+
+/// A 24-hour wall clock time: "08:15", "14:56", "3:14".
+fn parse_clock_time(raw: &str) -> Result<NaiveTime, String> {
+    let value = raw.trim();
+    NaiveTime::parse_from_str(value, "%H:%M")
+        .map_err(|_| format!("'{value}' is not a 24-hour time like 08:15 or 14:56"))
 }
 
 async fn run_clockout() -> anyhow::Result<()> {
@@ -379,6 +412,26 @@ mod tests {
         assert!(shown.contains("cannot be empty"), "no reason given: {shown}");
         assert!(shown.contains("not a date"), "no reason given: {shown}");
         assert!(shown.contains("has no @"), "no reason given: {shown}");
+    }
+
+    #[test]
+    fn clock_times_are_read_in_24_hour_form() {
+        let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+
+        assert_eq!(parse_clock_time("08:15"), Ok(at(8, 15)));
+        assert_eq!(parse_clock_time("14:56"), Ok(at(14, 56)));
+        assert_eq!(parse_clock_time("00:00"), Ok(at(0, 0)));
+        assert_eq!(parse_clock_time("23:59"), Ok(at(23, 59)));
+        assert_eq!(parse_clock_time("3:14"), Ok(at(3, 14)), "a bare hour is fine");
+        assert_eq!(parse_clock_time(" 8:15 "), Ok(at(8, 15)), "surrounding space is trimmed");
+    }
+
+    #[test]
+    fn times_that_are_not_times_are_rejected_with_an_example() {
+        for bad in ["25:00", "14:60", "1456", "2:30pm", "", "half eight", "14:56:30"] {
+            let err = parse_clock_time(bad).expect_err(&format!("{bad:?} should be rejected"));
+            assert!(err.contains("08:15"), "the message should show the shape: {err}");
+        }
     }
 
     #[test]

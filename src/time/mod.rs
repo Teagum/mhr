@@ -10,7 +10,7 @@
 //! shift, and [`TimeEntries::clock_out`] refuses while a break is open, so a break can
 //! neither precede nor outlive the shift it belongs to.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use sqlx::any::AnyRow;
 use sqlx::Row;
 
@@ -237,6 +237,37 @@ impl<'a> TimeEntries<'a> {
     }
 }
 
+/// The instant at which a wall-clock time occurred on a given date, in a given zone.
+///
+/// People enter times as they read them off a clock; the database stores instants. Between
+/// the two sits the one hour a year that happens twice and the one that never happens at
+/// all, which is why this returns a `Result` rather than a `DateTime`.
+pub fn local_datetime<Tz: TimeZone>(
+    date: NaiveDate,
+    time: NaiveTime,
+    zone: &Tz,
+) -> Result<DateTime<Utc>> {
+    resolve_local(zone.from_local_datetime(&date.and_time(time)), date, time)
+}
+
+fn resolve_local<Tz: TimeZone>(
+    found: MappedLocalTime<DateTime<Tz>>,
+    date: NaiveDate,
+    time: NaiveTime,
+) -> Result<DateTime<Utc>> {
+    match found {
+        MappedLocalTime::Single(at) => Ok(at.with_timezone(&Utc)),
+
+        // Clocks went back, so the wall clock read this time twice. Take the first: it is
+        // the earlier instant, so a shift starting then is never recorded as shorter than
+        // it was, and it is what someone glancing at the clock would have meant.
+        MappedLocalTime::Ambiguous(first, _) => Ok(first.with_timezone(&Utc)),
+
+        // Clocks went forward over it; there is no instant to record.
+        MappedLocalTime::None => Err(Error::ImpossibleLocalTime { date, time }),
+    }
+}
+
 /// Refuse to close an interval at a moment before it opened.
 ///
 /// The CHECK constraints would catch this anyway, but as raw SQL error text. It happens when
@@ -320,6 +351,44 @@ mod tests {
             ended_at: ended,
             created_at: String::new(),
             updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_wall_clock_time_becomes_the_instant_it_names() {
+        // +02:00, as Berlin is in summer.
+        let zone = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 22).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+
+        let instant = local_datetime(date, time, &zone).expect("an ordinary day");
+        assert_eq!(instant, at(6, 15), "08:15 local is 06:15 UTC at +02:00");
+    }
+
+    #[test]
+    fn the_hour_that_happens_twice_resolves_to_its_first_occurrence() {
+        let earlier = at(0, 30);
+        let later = at(1, 30);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 25).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(2, 30, 0).unwrap();
+
+        let resolved = resolve_local(MappedLocalTime::Ambiguous(earlier, later), date, time)
+            .expect("ambiguous is still recordable");
+        assert_eq!(resolved, earlier);
+    }
+
+    #[test]
+    fn the_hour_that_never_happens_is_refused() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(2, 30, 0).unwrap();
+
+        let err = resolve_local(MappedLocalTime::<DateTime<Utc>>::None, date, time)
+            .expect_err("that time did not exist");
+        match err {
+            Error::ImpossibleLocalTime { date: d, time: t } => {
+                assert_eq!((d, t), (date, time));
+            }
+            other => panic!("expected ImpossibleLocalTime, got: {other}"),
         }
     }
 
