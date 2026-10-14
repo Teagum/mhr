@@ -5,17 +5,19 @@
 //! repository checks the same thing first, so the message says *since when*; the index is
 //! what makes it true rather than merely likely.
 //!
-//! One invariant lives only here, because no CHECK can reach across tables: a break belongs
-//! inside its shift. [`TimeEntries::start_break`] only ever opens one against the open
-//! shift, and [`TimeEntries::clock_out`] refuses while a break is open, so a break can
-//! neither precede nor outlive the shift it belongs to.
+//! Ordering lives only here, because no CHECK can reach across tables. Every write checks
+//! that its time does not precede what it has to follow -- a shift starts no earlier than
+//! the last one ended, a break lies inside its shift and after the previous break, and
+//! nothing closes before it opened. When every time was "now" most of this held by
+//! construction; `--time` made it something that has to be checked, and the migration's
+//! comment saying otherwise predates that and cannot be edited (sqlx checksums the file).
 
 use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use crate::db::Db;
-use crate::error::{Error, Result};
+use crate::error::{Boundary, Error, Result};
 use crate::users::User;
 
 /// How timestamps are spelled in the database: ISO-8601 UTC, whole seconds.
@@ -114,12 +116,15 @@ impl<'a> TimeEntries<'a> {
         Self { db }
     }
 
-    /// Start a shift.
-    pub async fn clock_in(&self, user: &User, now: DateTime<Utc>) -> Result<TimeEntry> {
+    /// Start a shift at `at`.
+    pub async fn clock_in(&self, user: &User, at: DateTime<Utc>) -> Result<TimeEntry> {
         if let Some(open) = self.open_entry(user).await? {
             return Err(Error::AlreadyClockedIn {
                 since: open.started_at,
             });
+        }
+        if let Some(last) = self.last_shift_end(user).await? {
+            not_before(at, last, Boundary::LastShiftEnded)?;
         }
 
         let row = sqlx::query(
@@ -127,48 +132,59 @@ impl<'a> TimeEntries<'a> {
              RETURNING id, user_id, started_at, ended_at, created_at, updated_at",
         )
         .bind(user.id)
-        .bind(format_timestamp(now))
+        .bind(format_timestamp(at))
         .fetch_one(self.db.pool())
         .await?;
 
         to_entry(&row)
     }
 
-    /// End the open shift, returning it with its breaks.
-    pub async fn clock_out(&self, user: &User, now: DateTime<Utc>) -> Result<Shift> {
+    /// End the open shift at `at`, returning it with its breaks.
+    pub async fn clock_out(&self, user: &User, at: DateTime<Utc>) -> Result<Shift> {
         let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
+        let breaks = self.breaks_for(open.id).await?;
 
-        if let Some(open_break) = self.open_break(open.id).await? {
+        if let Some(running) = breaks.iter().find(|b| b.is_open()) {
             return Err(Error::OpenBreak {
-                since: open_break.started_at,
+                since: running.started_at,
             });
         }
-        guard_clock(now, open.started_at)?;
+        not_before(at, open.started_at, Boundary::ShiftStarted)?;
+        if let Some(last) = last_break_end(&breaks) {
+            not_before(at, last, Boundary::LastBreakEnded)?;
+        }
 
         let row = sqlx::query(
             "UPDATE time_entries SET ended_at = $1, updated_at = $1 \
              WHERE id = $2 AND ended_at IS NULL \
              RETURNING id, user_id, started_at, ended_at, created_at, updated_at",
         )
-        .bind(format_timestamp(now))
+        .bind(format_timestamp(at))
         .bind(open.id)
         .fetch_optional(self.db.pool())
         .await?
         .ok_or(Error::NotClockedIn)?;
 
-        let entry = to_entry(&row)?;
-        let breaks = self.breaks_for(entry.id).await?;
-        Ok(Shift { entry, breaks })
+        // Closing the shift touched no break, so the list read above is still current.
+        Ok(Shift {
+            entry: to_entry(&row)?,
+            breaks,
+        })
     }
 
-    /// Begin a break within the open shift.
-    pub async fn start_break(&self, user: &User, now: DateTime<Utc>) -> Result<Break> {
+    /// Begin a break at `at`, within the open shift.
+    pub async fn start_break(&self, user: &User, at: DateTime<Utc>) -> Result<Break> {
         let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
+        let breaks = self.breaks_for(open.id).await?;
 
-        if let Some(running) = self.open_break(open.id).await? {
+        if let Some(running) = breaks.iter().find(|b| b.is_open()) {
             return Err(Error::AlreadyOnBreak {
                 since: running.started_at,
             });
+        }
+        not_before(at, open.started_at, Boundary::ShiftStarted)?;
+        if let Some(last) = last_break_end(&breaks) {
+            not_before(at, last, Boundary::LastBreakEnded)?;
         }
 
         let row = sqlx::query(
@@ -176,25 +192,25 @@ impl<'a> TimeEntries<'a> {
              RETURNING id, time_entry_id, started_at, ended_at, created_at, updated_at",
         )
         .bind(open.id)
-        .bind(format_timestamp(now))
+        .bind(format_timestamp(at))
         .fetch_one(self.db.pool())
         .await?;
 
         to_break(&row)
     }
 
-    /// End the running break.
-    pub async fn end_break(&self, user: &User, now: DateTime<Utc>) -> Result<Break> {
+    /// End the running break at `at`.
+    pub async fn end_break(&self, user: &User, at: DateTime<Utc>) -> Result<Break> {
         let open = self.open_entry(user).await?.ok_or(Error::NotClockedIn)?;
         let running = self.open_break(open.id).await?.ok_or(Error::NotOnBreak)?;
-        guard_clock(now, running.started_at)?;
+        not_before(at, running.started_at, Boundary::BreakStarted)?;
 
         let row = sqlx::query(
             "UPDATE breaks SET ended_at = $1, updated_at = $1 \
              WHERE time_entry_id = $2 AND ended_at IS NULL \
              RETURNING id, time_entry_id, started_at, ended_at, created_at, updated_at",
         )
-        .bind(format_timestamp(now))
+        .bind(format_timestamp(at))
         .bind(open.id)
         .fetch_optional(self.db.pool())
         .await?
@@ -223,6 +239,21 @@ impl<'a> TimeEntries<'a> {
         };
         let breaks = self.breaks_for(entry.id).await?;
         Ok(Some(Shift { entry, breaks }))
+    }
+
+    /// When the user's most recent finished shift ended, if they have one.
+    async fn last_shift_end(&self, user: &User) -> Result<Option<DateTime<Utc>>> {
+        // Lexical order is chronological for fixed-width UTC timestamps.
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT ended_at FROM time_entries \
+             WHERE user_id = $1 AND ended_at IS NOT NULL \
+             ORDER BY ended_at DESC LIMIT 1",
+        )
+        .bind(user.id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        parse_optional("ended_at", latest)
     }
 
     async fn open_break(&self, time_entry_id: i64) -> Result<Option<Break>> {
@@ -281,16 +312,24 @@ fn resolve_local<Tz: TimeZone>(
     }
 }
 
-/// Refuse to close an interval at a moment before it opened.
+/// Refuse a time that precedes a moment it has to follow.
 ///
-/// The CHECK constraints would catch this anyway, but as raw SQL error text. It happens when
-/// the system clock is corrected backwards mid-shift, which is nobody's mistake and deserves
-/// a sentence that says so.
-fn guard_clock(now: DateTime<Utc>, started_at: DateTime<Utc>) -> Result<()> {
-    if now < started_at {
-        return Err(Error::ClockWentBackwards { since: started_at });
+/// The CHECK constraints catch the within-row case (an interval ending before it starts), but
+/// as raw SQL error text; everything across rows they cannot see at all.
+fn not_before(at: DateTime<Utc>, limit: DateTime<Utc>, boundary: Boundary) -> Result<()> {
+    if at < limit {
+        return Err(Error::TooEarly {
+            at,
+            limit,
+            boundary,
+        });
     }
     Ok(())
+}
+
+/// When the latest finished break ended.
+fn last_break_end(breaks: &[Break]) -> Option<DateTime<Utc>> {
+    breaks.iter().filter_map(|b| b.ended_at).max()
 }
 
 /// Written with an explicit format string so the `Z` suffix matches what the CHECK

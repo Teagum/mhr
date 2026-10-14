@@ -28,7 +28,7 @@ cargo run -- db migrate    # apply pending migrations
 cargo run -- db info       # resolved database target + migration state
 cargo run -- register      # interactive; answers can be piped in for a quick check
 cargo run -- clockin       # also: clockout, break start, break end, shift
-cargo run -- clockin -t 08:15   # backdate the start to a time earlier today
+cargo run -- clockin -t 08:15   # -t also works on `break start` / `break end`
 ```
 
 Point the CLI at a throwaway database instead of the real one:
@@ -96,8 +96,13 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
 - sqlx checksums applied migrations. Once a migration has run against any database you care
   about, add a new file rather than editing it.
 - A CHECK cannot reference another table, and a trigger would not survive the move to
-  Postgres. Cross-table invariants (a break lying inside its shift) hold by construction in
-  the repository instead, and the tests pin them.
+  Postgres, so cross-row ordering is checked by the repository on every write: shifts do not
+  overlap, a break lies inside its shift and after the previous one, nothing closes before
+  it opened. Each boundary is a `not_before` call that fails with `Error::TooEarly`, naming
+  the `Boundary` crossed. Do not rely on "it holds by construction" for a new invariant —
+  that was true of breaks only while every time was *now*, and `--time` quietly ended it.
+  The `0002` migration's comment still says "by construction"; it cannot be corrected
+  because sqlx checksums the whole file, comments included.
 
 ## Schema conventions
 
@@ -117,6 +122,9 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
 - Domain timestamps are supplied by the application so tests can control the clock;
   `created_at`/`updated_at` keep their SQL defaults as row bookkeeping. Store UTC, display
   local — the library never formats a time, the binary always does.
+- `TooEarly` is phrased by the binary according to where the time came from: a typed
+  `--time` is the person's mistake ("12:00 is before the break started at 12:30"), while
+  *now* being too early means the system clock went backwards. `explain()` takes that flag.
 - Turning a wall-clock time the user typed into an instant goes through
   `time::local_datetime`, never `and_utc()` or a bare `from_local_datetime().unwrap()`: one
   local hour a year happens twice and one never happens, and it returns a `Result` for

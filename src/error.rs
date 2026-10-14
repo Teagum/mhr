@@ -1,5 +1,7 @@
 //! The library's error type.
 
+use std::fmt;
+
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
 /// Anything that can go wrong inside the mhr library.
@@ -65,11 +67,40 @@ pub enum Error {
     #[error("{time} did not happen on {date}: the clocks went forward over it")]
     ImpossibleLocalTime { date: NaiveDate, time: NaiveTime },
 
-    /// The clock now reads earlier than when the shift or break began, so closing it would
-    /// store an interval that ends before it starts. Usually a clock correction (NTP,
-    /// suspend/resume) rather than anything the user did.
-    #[error("the clock now reads earlier than {since}, when this started")]
-    ClockWentBackwards { since: DateTime<Utc> },
+    /// A time falls before a moment it has to follow, so recording it would put an interval
+    /// out of order: ending before it began, a break outside its shift, or two shifts or two
+    /// breaks overlapping. The time is either one somebody typed with `--time` or the system
+    /// clock having been corrected backwards; the front end knows which, and says so.
+    #[error("{at} is before {boundary} at {limit}")]
+    TooEarly {
+        at: DateTime<Utc>,
+        limit: DateTime<Utc>,
+        boundary: Boundary,
+    },
+}
+
+/// The moment a recorded time was found to precede. See [`Error::TooEarly`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    /// Closing a shift, or opening a break in it, before the shift began.
+    ShiftStarted,
+    /// Ending a break before it began.
+    BreakStarted,
+    /// Starting a break, or ending the shift, before the previous break ended.
+    LastBreakEnded,
+    /// Starting a shift before the previous one ended.
+    LastShiftEnded,
+}
+
+impl fmt::Display for Boundary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Boundary::ShiftStarted => "the shift started",
+            Boundary::BreakStarted => "the break started",
+            Boundary::LastBreakEnded => "the last break ended",
+            Boundary::LastShiftEnded => "the last shift ended",
+        })
+    }
 }
 
 /// Shorthand for results carrying [`Error`].

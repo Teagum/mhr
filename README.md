@@ -33,7 +33,8 @@ Early. Two modules work end to end:
   costs one line rather than the whole form.
 - **`mhr clockin` / `mhr clockout`**, with `mhr break start` / `mhr break end` — records
   shifts and the breaks taken during them, and reports the time actually worked. If you
-  forgot to clock in, `mhr clockin -t 08:15` backdates the start to that time today.
+  forgot, `-t 08:15` records that time today instead of now — on `clockin`, `break start`
+  and `break end` alike. Times that would put shifts or breaks out of order are refused.
   **`mhr shift`** shows the shift in progress: when it started, the breaks so far, and how
   long you have been on it.
 

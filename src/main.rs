@@ -7,7 +7,7 @@ use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use mhr::db::config;
 use mhr::time::{Shift, TimeEntries, local_datetime};
 use mhr::users::{Invalid, NewUser, Users, validate};
@@ -33,9 +33,8 @@ enum Command {
     /// Start a shift
     #[command(name = "clockin", alias = "clock-in")]
     Clockin {
-        /// Start the shift at this time today instead of now, as 24-hour HH:MM (e.g. 08:15)
-        #[arg(short, long, value_parser = parse_clock_time)]
-        time: Option<NaiveTime>,
+        #[command(flatten)]
+        at: At,
     },
 
     /// End the current shift
@@ -55,9 +54,39 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum BreakCommand {
     /// Begin a break
-    Start,
+    Start {
+        #[command(flatten)]
+        at: At,
+    },
     /// Return from a break
-    End,
+    End {
+        #[command(flatten)]
+        at: At,
+    },
+}
+
+/// `--time HH:MM`, shared by every command that records a moment.
+#[derive(Debug, Args)]
+struct At {
+    /// Record this time today instead of now, as 24-hour HH:MM (e.g. 08:15)
+    #[arg(short, long, value_parser = parse_clock_time)]
+    time: Option<NaiveTime>,
+}
+
+impl At {
+    /// The instant to record: now, or the given time earlier today.
+    fn resolve(&self) -> anyhow::Result<DateTime<Utc>> {
+        match self.time {
+            None => Ok(Utc::now()),
+            Some(time) => backdate(time),
+        }
+    }
+
+    /// Whether the time was typed rather than read off the clock, which decides how an
+    /// out-of-order time is explained.
+    fn typed(&self) -> bool {
+        self.time.is_some()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -73,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Db { command } => run_db(command).await,
         Command::Register => run_register().await,
-        Command::Clockin { time } => run_clockin(time).await,
+        Command::Clockin { at } => run_clockin(at).await,
         Command::Clockout => run_clockout().await,
         Command::Shift => run_shift().await,
         Command::Break { command } => run_break(command).await,
@@ -241,17 +270,12 @@ async fn current_context() -> anyhow::Result<(Db, mhr::users::User)> {
     Ok((db, user))
 }
 
-async fn run_clockin(time: Option<NaiveTime>) -> anyhow::Result<()> {
+async fn run_clockin(at: At) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
-    let started = match time {
-        None => Utc::now(),
-        Some(time) => backdate(time)?,
-    };
-
     let entry = TimeEntries::new(&db)
-        .clock_in(&user, started)
+        .clock_in(&user, at.resolve()?)
         .await
-        .map_err(explain)?;
+        .map_err(|e| explain(e, at.typed()))?;
     db.close().await;
 
     println!("Clocked in at {}.", clock(entry.started_at));
@@ -260,16 +284,15 @@ async fn run_clockin(time: Option<NaiveTime>) -> anyhow::Result<()> {
 
 /// Resolve `--time HH:MM` against today's local date.
 ///
-/// A time still to come is refused: it is almost always a typo, and recording one would make
-/// the eventual clock-out land before the clock-in, which the schema rejects with a far worse
-/// message than this one.
+/// A time still to come is refused: it is almost always a typo, and recording one would put
+/// whatever comes next -- the clock-out, the end of the break -- before it.
 fn backdate(time: NaiveTime) -> anyhow::Result<DateTime<Utc>> {
     let today = Local::now().date_naive();
     let started = local_datetime(today, time, &Local)?;
 
     anyhow::ensure!(
         started <= Utc::now(),
-        "{} is still to come today; `clockin --time` records a time that has already passed",
+        "{} is still to come today; `--time` records a time that has already passed",
         time.format("%H:%M")
     );
     Ok(started)
@@ -287,7 +310,7 @@ async fn run_clockout() -> anyhow::Result<()> {
     let shift = TimeEntries::new(&db)
         .clock_out(&user, Utc::now())
         .await
-        .map_err(explain)?;
+        .map_err(|e| explain(e, false))?;
     db.close().await;
 
     let ended = shift.entry.ended_at.expect("a closed shift has an end");
@@ -299,16 +322,21 @@ async fn run_clockout() -> anyhow::Result<()> {
 async fn run_break(command: BreakCommand) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
     let entries = TimeEntries::new(&db);
-    let now = Utc::now();
 
     match command {
-        BreakCommand::Start => {
-            let taken = entries.start_break(&user, now).await.map_err(explain)?;
+        BreakCommand::Start { at } => {
+            let taken = entries
+                .start_break(&user, at.resolve()?)
+                .await
+                .map_err(|e| explain(e, at.typed()))?;
             db.close().await;
             println!("Break started at {}.", clock(taken.started_at));
         }
-        BreakCommand::End => {
-            let taken = entries.end_break(&user, now).await.map_err(explain)?;
+        BreakCommand::End { at } => {
+            let taken = entries
+                .end_break(&user, at.resolve()?)
+                .await
+                .map_err(|e| explain(e, at.typed()))?;
             db.close().await;
             let ended = taken.ended_at.expect("a closed break has an end");
             let length = taken.duration().expect("a closed break has a length");
@@ -383,7 +411,11 @@ fn summarise(shift: &Shift, now: DateTime<Utc>) -> String {
 
 /// Re-render the errors that carry a bare UTC timestamp, so the reader sees their own clock.
 /// The library deliberately does no formatting; this is the front end's half of that.
-fn explain(err: Error) -> anyhow::Error {
+///
+/// `typed` says whether the time came from `--time`. An out-of-order time then means the
+/// person typed the wrong one; otherwise the system clock itself went backwards, which is
+/// nobody's mistake and needs a different sentence.
+fn explain(err: Error, typed: bool) -> anyhow::Error {
     match err {
         Error::AlreadyClockedIn { since } => {
             anyhow::anyhow!("already clocked in since {}", clock(since))
@@ -395,10 +427,19 @@ fn explain(err: Error) -> anyhow::Error {
             "still on a break that started at {}; run `mhr break end` first",
             clock(since)
         ),
-        Error::ClockWentBackwards { since } => anyhow::anyhow!(
-            "the clock now reads earlier than {}, when this started; \
-             check the system time before recording it",
-            clock(since)
+        Error::TooEarly {
+            at,
+            limit,
+            boundary,
+        } if typed => anyhow::anyhow!("{} is before {boundary} at {}", clock(at), clock(limit)),
+        Error::TooEarly {
+            at,
+            limit,
+            boundary,
+        } => anyhow::anyhow!(
+            "the clock reads {}, which is before {boundary} at {}; check the system time",
+            clock(at),
+            clock(limit)
         ),
         other => other.into(),
     }
@@ -639,6 +680,35 @@ mod tests {
         assert!(
             shown.contains("On shift 4h 45m, worked 4h (45m break)."),
             "got: {shown}"
+        );
+    }
+
+    #[test]
+    fn an_out_of_order_time_is_blamed_on_the_right_thing() {
+        let err = || Error::TooEarly {
+            at: now_at(12, 0),
+            limit: now_at(12, 30),
+            boundary: mhr::Boundary::BreakStarted,
+        };
+
+        let typed = explain(err(), true).to_string();
+        assert!(
+            typed.contains("is before the break started at"),
+            "got: {typed}"
+        );
+        assert!(
+            !typed.contains("system time"),
+            "a typo is not a clock fault: {typed}"
+        );
+
+        let clock_fault = explain(err(), false).to_string();
+        assert!(
+            clock_fault.starts_with("the clock reads"),
+            "got: {clock_fault}"
+        );
+        assert!(
+            clock_fault.contains("check the system time"),
+            "got: {clock_fault}"
         );
     }
 

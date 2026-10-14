@@ -12,4 +12,4 @@ pub mod time;
 pub mod users;
 
 pub use db::Db;
-pub use error::{Error, Result};
+pub use error::{Boundary, Error, Result};

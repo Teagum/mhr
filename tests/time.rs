@@ -3,7 +3,7 @@
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use mhr::time::TimeEntries;
 use mhr::users::{NewUser, User, Users};
-use mhr::{Db, Error};
+use mhr::{Boundary, Db, Error};
 use tempfile::TempDir;
 
 struct TestDb {
@@ -242,41 +242,157 @@ async fn two_users_can_be_clocked_in_at_the_same_time() {
     assert!(entries.open_entry(&two).await.expect("query").is_some());
 }
 
+/// Assert a write was refused as out of order, at the expected boundary.
+fn assert_too_early(err: Error, at_: DateTime<Utc>, limit_: DateTime<Utc>, boundary_: Boundary) {
+    match err {
+        Error::TooEarly {
+            at,
+            limit,
+            boundary,
+        } => {
+            assert_eq!((at, limit, boundary), (at_, limit_, boundary_));
+        }
+        other => panic!("expected TooEarly {{ {boundary_:?} }}, got: {other}"),
+    }
+}
+
 #[tokio::test]
-async fn a_clock_that_went_backwards_is_explained_rather_than_dumped() {
+async fn a_break_can_be_backdated_within_its_shift() {
     let t = TestDb::migrated().await;
     let user = t.with_user(1).await;
     let entries = TimeEntries::new(&t.db);
     entries.clock_in(&user, at(8, 15)).await.expect("clock in");
 
-    // The system clock was corrected backwards mid-shift.
-    match entries
-        .clock_out(&user, at(7, 0))
-        .await
-        .expect_err("ends before it starts")
-    {
-        Error::ClockWentBackwards { since } => assert_eq!(since, at(8, 15)),
-        other => panic!("expected ClockWentBackwards, got: {other}"),
-    }
+    // Both ends given explicitly, as `break start -t` / `break end -t` would.
+    let started = entries.start_break(&user, at(12, 0)).await.expect("start");
+    let ended = entries.end_break(&user, at(12, 30)).await.expect("end");
 
+    assert_eq!(started.started_at, at(12, 0));
+    assert_eq!(ended.duration(), Some(TimeDelta::minutes(30)));
+}
+
+#[tokio::test]
+async fn a_break_cannot_start_before_its_shift() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 15)).await.expect("clock in");
+
+    let err = entries
+        .start_break(&user, at(7, 0))
+        .await
+        .expect_err("before the shift");
+    assert_too_early(err, at(7, 0), at(8, 15), Boundary::ShiftStarted);
+}
+
+#[tokio::test]
+async fn breaks_cannot_overlap() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 15)).await.expect("clock in");
+    entries
+        .start_break(&user, at(10, 0))
+        .await
+        .expect("first break");
+    entries.end_break(&user, at(10, 15)).await.expect("back");
+
+    let err = entries
+        .start_break(&user, at(10, 5))
+        .await
+        .expect_err("inside the first break");
+    assert_too_early(err, at(10, 5), at(10, 15), Boundary::LastBreakEnded);
+
+    // Back to back is not an overlap.
+    entries
+        .start_break(&user, at(10, 15))
+        .await
+        .expect("starting as the last one ended");
+}
+
+#[tokio::test]
+async fn a_break_cannot_end_before_it_started() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 15)).await.expect("clock in");
     entries.start_break(&user, at(12, 30)).await.expect("break");
-    match entries
+
+    let err = entries
         .end_break(&user, at(12, 0))
         .await
-        .expect_err("ends before it starts")
-    {
-        Error::ClockWentBackwards { since } => assert_eq!(since, at(12, 30)),
-        other => panic!("expected ClockWentBackwards, got: {other}"),
-    }
+        .expect_err("ends before it starts");
+    assert_too_early(err, at(12, 0), at(12, 30), Boundary::BreakStarted);
+}
 
-    // Nothing was written: the shift and its break are still open.
+#[tokio::test]
+async fn a_shift_cannot_end_before_it_started_or_before_its_last_break_ended() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 15)).await.expect("clock in");
+
+    let err = entries
+        .clock_out(&user, at(7, 0))
+        .await
+        .expect_err("before the shift");
+    assert_too_early(err, at(7, 0), at(8, 15), Boundary::ShiftStarted);
+
+    // A break recorded up to 13:00 means the shift cannot have ended at 12:45.
+    entries.start_break(&user, at(12, 30)).await.expect("break");
+    entries.end_break(&user, at(13, 0)).await.expect("back");
+    let err = entries
+        .clock_out(&user, at(12, 45))
+        .await
+        .expect_err("inside the break");
+    assert_too_early(err, at(12, 45), at(13, 0), Boundary::LastBreakEnded);
+}
+
+#[tokio::test]
+async fn shifts_cannot_overlap() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 0)).await.expect("morning");
+    entries.clock_out(&user, at(12, 0)).await.expect("midday");
+
+    // `clockin -t 11:00` after a shift that ran until 12:00.
+    let err = entries
+        .clock_in(&user, at(11, 0))
+        .await
+        .expect_err("inside the last shift");
+    assert_too_early(err, at(11, 0), at(12, 0), Boundary::LastShiftEnded);
+
+    entries
+        .clock_in(&user, at(12, 0))
+        .await
+        .expect("back to back is not an overlap");
+}
+
+#[tokio::test]
+async fn a_refused_time_writes_nothing() {
+    let t = TestDb::migrated().await;
+    let user = t.with_user(1).await;
+    let entries = TimeEntries::new(&t.db);
+    entries.clock_in(&user, at(8, 15)).await.expect("clock in");
+    entries.start_break(&user, at(12, 30)).await.expect("break");
+
+    entries
+        .end_break(&user, at(12, 0))
+        .await
+        .expect_err("refused");
+    entries
+        .clock_out(&user, at(7, 0))
+        .await
+        .expect_err("refused");
+
     let shift = entries
         .open_shift(&user)
         .await
         .expect("query")
         .expect("still open");
-    assert!(shift.entry.is_open());
-    assert!(shift.open_break().is_some());
+    assert!(shift.entry.is_open(), "the shift is untouched");
+    assert!(shift.open_break().is_some(), "the break is untouched");
 }
 
 /// The repository checks these first for the sake of the message; the schema is what makes
