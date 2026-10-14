@@ -33,8 +33,11 @@ Early. Two modules work end to end:
   costs one line rather than the whole form.
 - **`mhr clockin` / `mhr clockout`**, with `mhr break start` / `mhr break end` — records
   shifts and the breaks taken during them, and reports the time actually worked. If you
-  forgot, `-t 08:15` records that time today instead of now — on `clockin`, `break start`
-  and `break end` alike. Times that would put shifts or breaks out of order are refused.
+  forgot, `-t 08:15` records that time instead of now, on every one of them. Clocking in,
+  it means today; otherwise it means the first 08:15 after the shift or break began, so a
+  shift left running overnight is closed on the day it really ended (`clockout -t 17:00`).
+  Times that would put shifts or breaks out of order are refused, and so is recording *now*
+  against a shift or break that began more than a day ago.
   **`mhr shift`** shows the shift in progress: when it started, the breaks so far, and how
   long you have been on it.
 
@@ -64,7 +67,7 @@ cargo run -- db info       # show where the database lives and its migration sta
 
 Dates may be entered as `1990-05-17` or `17.05.1990`; both are stored in ISO form. Leave the
 phone number blank if there isn't one. `--time` takes a 24-hour `HH:MM` in your local
-timezone and only accepts a time that has already passed today.
+timezone and only accepts a time that has already passed.
 
 ## Configuration
 

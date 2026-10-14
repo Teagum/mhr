@@ -12,7 +12,7 @@
 //! construction; `--time` made it something that has to be checked, and the migration's
 //! comment saying otherwise predates that and cannot be edited (sqlx checksums the file).
 
-use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
@@ -294,6 +294,39 @@ pub fn local_datetime<Tz: TimeZone>(
     resolve_local(zone.from_local_datetime(&date.and_time(time)), date, time)
 }
 
+/// The first instant at or after `since` at which the wall clock in `zone` reads `time`:
+/// on `since`'s own day if the clock had not yet passed `time` then, otherwise the next day.
+///
+/// This is how a typed time is read when there is something to read it against. Someone
+/// who forgot to clock out yesterday types the time they left, and the open shift already
+/// says which day that was; a night shift's morning end lands on the morning after.
+///
+/// The comparison is to the minute, because that is all a typed time can say: a shift that
+/// began at 08:15:40 and is closed at "08:15" stays on the same day, where the repository
+/// then refuses it as too early rather than this quietly moving it a day on.
+pub fn next_occurrence<Tz: TimeZone>(
+    since: DateTime<Utc>,
+    time: NaiveTime,
+    zone: &Tz,
+) -> Result<DateTime<Utc>> {
+    let local = since.with_timezone(zone).naive_local();
+    let floor = NaiveTime::from_hms_opt(local.hour(), local.minute(), 0)
+        .expect("an hour and minute read off a clock are valid");
+
+    // Decided on the wall clock rather than by resolving both days, so a time the clocks
+    // skipped on `since`'s day is not an error when it is the next day that is meant.
+    let date = if time >= floor {
+        local.date()
+    } else {
+        local.date().succ_opt().ok_or_else(|| {
+            Error::StoredData(format!(
+                "{since} is at the end of the representable calendar"
+            ))
+        })?
+    };
+    local_datetime(date, time, zone)
+}
+
 fn resolve_local<Tz: TimeZone>(
     found: MappedLocalTime<DateTime<Tz>>,
     date: NaiveDate,
@@ -442,6 +475,39 @@ mod tests {
             }
             other => panic!("expected ImpossibleLocalTime, got: {other}"),
         }
+    }
+
+    #[test]
+    fn a_typed_time_is_read_as_the_first_one_after_the_anchor() {
+        // +02:00, so 08:00 local on the 22nd is at(6, 0).
+        let zone = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let time = |h, m| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        let started = at(6, 0);
+
+        let same_day = next_occurrence(started, time(17, 0), &zone).expect("resolvable");
+        assert_eq!(
+            same_day,
+            at(15, 0),
+            "17:00 after an 08:00 start is that afternoon"
+        );
+
+        let next_day = next_occurrence(started, time(6, 0), &zone).expect("resolvable");
+        assert_eq!(
+            next_day,
+            at(4, 0) + TimeDelta::days(1),
+            "06:00 after an 08:00 start is the next morning"
+        );
+    }
+
+    #[test]
+    fn the_anchors_own_minute_stays_on_its_day() {
+        let zone = chrono::FixedOffset::east_opt(0).unwrap();
+        let started = at(8, 15) + TimeDelta::seconds(40);
+        let time = chrono::NaiveTime::from_hms_opt(8, 15, 0).unwrap();
+
+        // Earlier than the anchor by seconds, so the repository refuses it as too early --
+        // which says what is wrong, where rolling over to tomorrow would hide it.
+        assert_eq!(next_occurrence(started, time, &zone).unwrap(), at(8, 15));
     }
 
     #[test]

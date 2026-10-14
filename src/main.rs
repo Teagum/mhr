@@ -6,12 +6,12 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
-use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
 use mhr::db::config;
-use mhr::time::{Shift, TimeEntries, local_datetime};
+use mhr::time::{Shift, TimeEntries, local_datetime, next_occurrence};
 use mhr::users::{Invalid, NewUser, Users, validate};
-use mhr::{Db, Error};
+use mhr::{Boundary, Db, Error};
 
 #[derive(Debug, Parser)]
 #[command(name = "mhr", version, about = "Modular human resource system")]
@@ -39,7 +39,10 @@ enum Command {
 
     /// End the current shift
     #[command(name = "clockout", alias = "clock-out")]
-    Clockout,
+    Clockout {
+        #[command(flatten)]
+        at: At,
+    },
 
     /// Show the shift in progress
     Shift,
@@ -68,17 +71,36 @@ enum BreakCommand {
 /// `--time HH:MM`, shared by every command that records a moment.
 #[derive(Debug, Args)]
 struct At {
-    /// Record this time today instead of now, as 24-hour HH:MM (e.g. 08:15)
+    /// Record this time instead of now, as 24-hour HH:MM (e.g. 08:15). Clocking in, it
+    /// means today; otherwise the first such time after the shift or break began, so a
+    /// shift left open overnight can be closed on the day it really ended
     #[arg(short, long, value_parser = parse_clock_time)]
     time: Option<NaiveTime>,
 }
 
+/// What a recorded time is read against: the start of the shift or break it belongs to.
+#[derive(Debug, Clone, Copy)]
+struct Anchor {
+    at: DateTime<Utc>,
+    boundary: Boundary,
+}
+
+/// Longer than any shift or break, so an anchor this old means something was left open.
+const LEFT_OPEN: TimeDelta = TimeDelta::hours(24);
+
 impl At {
-    /// The instant to record: now, or the given time earlier today.
-    fn resolve(&self) -> anyhow::Result<DateTime<Utc>> {
+    /// The instant to record: now, or the typed time read against `anchor` -- today when
+    /// there is none, which is clocking in.
+    fn resolve(&self, anchor: Option<Anchor>) -> anyhow::Result<DateTime<Utc>> {
+        let now = Utc::now();
         match self.time {
-            None => Ok(Utc::now()),
-            Some(time) => backdate(time),
+            Some(time) => backdate(time, anchor.map(|a| a.at), now, &Local),
+            None => {
+                if let Some(anchor) = anchor {
+                    left_open(anchor, now)?;
+                }
+                Ok(now)
+            }
         }
     }
 
@@ -103,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Db { command } => run_db(command).await,
         Command::Register => run_register().await,
         Command::Clockin { at } => run_clockin(at).await,
-        Command::Clockout => run_clockout().await,
+        Command::Clockout { at } => run_clockout(at).await,
         Command::Shift => run_shift().await,
         Command::Break { command } => run_break(command).await,
     }
@@ -273,7 +295,7 @@ async fn current_context() -> anyhow::Result<(Db, mhr::users::User)> {
 async fn run_clockin(at: At) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
     let entry = TimeEntries::new(&db)
-        .clock_in(&user, at.resolve()?)
+        .clock_in(&user, at.resolve(None)?)
         .await
         .map_err(|e| explain(e, at.typed()))?;
     db.close().await;
@@ -282,20 +304,53 @@ async fn run_clockin(at: At) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve `--time HH:MM` against today's local date.
+/// Resolve `--time HH:MM`: the first such time after `since`, or today's when there is no
+/// `since` to read it against.
 ///
 /// A time still to come is refused: it is almost always a typo, and recording one would put
-/// whatever comes next -- the clock-out, the end of the break -- before it.
-fn backdate(time: NaiveTime) -> anyhow::Result<DateTime<Utc>> {
-    let today = Local::now().date_naive();
-    let started = local_datetime(today, time, &Local)?;
+/// whatever comes next -- the clock-out, the end of the break -- before it. The exception is
+/// a time that only lies ahead because it rolled over to the day after `since`: the person
+/// meant `since`'s own day, so that is returned, and the repository refuses it naming the
+/// moment it precedes -- "07:00 is before the shift started at 08:00" says what is wrong.
+fn backdate<Tz: TimeZone>(
+    time: NaiveTime,
+    since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    zone: &Tz,
+) -> anyhow::Result<DateTime<Utc>> {
+    let resolved = match since {
+        None => local_datetime(now.with_timezone(zone).date_naive(), time, zone)?,
+        Some(since) => next_occurrence(since, time, zone)?,
+    };
+    if resolved <= now {
+        return Ok(resolved);
+    }
 
-    anyhow::ensure!(
-        started <= Utc::now(),
-        "{} is still to come today; `--time` records a time that has already passed",
+    if let Some(since) = since {
+        let since_day = since.with_timezone(zone).date_naive();
+        if resolved.with_timezone(zone).date_naive() != since_day {
+            return Ok(local_datetime(since_day, time, zone)?);
+        }
+    }
+    anyhow::bail!(
+        "{} is still to come; `--time` records a time that has already passed",
         time.format("%H:%M")
+    )
+}
+
+/// Refuse to record *now* against something opened more than a day ago.
+///
+/// Nobody works a day without a break, so this is a shift or break left open by mistake;
+/// recording now would quietly book the whole gap. With `--time` the typed time is read
+/// against the anchor, which is what puts it on the right day.
+fn left_open(anchor: Anchor, now: DateTime<Utc>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        now - anchor.at <= LEFT_OPEN,
+        "{} {}, more than a day ago; give the time it really happened with `--time HH:MM`",
+        anchor.boundary,
+        moment(anchor.at, now),
     );
-    Ok(started)
+    Ok(())
 }
 
 /// A 24-hour wall clock time: "08:15", "14:56", "3:14".
@@ -305,45 +360,75 @@ fn parse_clock_time(raw: &str) -> Result<NaiveTime, String> {
         .map_err(|_| format!("'{value}' is not a 24-hour time like 08:15 or 14:56"))
 }
 
-async fn run_clockout() -> anyhow::Result<()> {
+async fn run_clockout(at: At) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
-    let shift = TimeEntries::new(&db)
-        .clock_out(&user, Utc::now())
+    let entries = TimeEntries::new(&db);
+    let open = entries
+        .open_shift(&user)
+        .await?
+        .ok_or(Error::NotClockedIn)?;
+
+    let shift = entries
+        .clock_out(&user, at.resolve(Some(shift_anchor(&open)))?)
         .await
-        .map_err(|e| explain(e, false))?;
+        .map_err(|e| explain(e, at.typed()))?;
     db.close().await;
 
+    let now = Utc::now();
     let ended = shift.entry.ended_at.expect("a closed shift has an end");
-    println!("Clocked out at {}.", clock(ended));
-    println!("{}", summarise(&shift, Utc::now()));
+    println!("Clocked out {}.", moment(ended, now));
+    println!("{}", summarise(&shift, now));
     Ok(())
 }
 
 async fn run_break(command: BreakCommand) -> anyhow::Result<()> {
     let (db, user) = current_context().await?;
     let entries = TimeEntries::new(&db);
+    let open = entries
+        .open_shift(&user)
+        .await?
+        .ok_or(Error::NotClockedIn)?;
 
     match command {
         BreakCommand::Start { at } => {
             let taken = entries
-                .start_break(&user, at.resolve()?)
+                .start_break(&user, at.resolve(Some(shift_anchor(&open)))?)
                 .await
                 .map_err(|e| explain(e, at.typed()))?;
             db.close().await;
-            println!("Break started at {}.", clock(taken.started_at));
+            println!("Break started {}.", moment(taken.started_at, Utc::now()));
         }
         BreakCommand::End { at } => {
+            let running = open.open_break().ok_or(Error::NotOnBreak)?;
+            let anchor = Anchor {
+                at: running.started_at,
+                boundary: Boundary::BreakStarted,
+            };
             let taken = entries
-                .end_break(&user, at.resolve()?)
+                .end_break(&user, at.resolve(Some(anchor))?)
                 .await
                 .map_err(|e| explain(e, at.typed()))?;
             db.close().await;
             let ended = taken.ended_at.expect("a closed break has an end");
             let length = taken.duration().expect("a closed break has a length");
-            println!("Break ended at {}. ({})", clock(ended), humanize(length));
+            println!(
+                "Break ended {}. ({})",
+                moment(ended, Utc::now()),
+                humanize(length)
+            );
         }
     }
     Ok(())
+}
+
+/// Clocking out and starting a break are both read against the start of the shift, not
+/// its last break: a time typed inside an earlier break then stays on the shift's day and
+/// is refused as overlapping, instead of rolling over to the next day.
+fn shift_anchor(shift: &Shift) -> Anchor {
+    Anchor {
+        at: shift.entry.started_at,
+        boundary: Boundary::ShiftStarted,
+    }
 }
 
 async fn run_shift() -> anyhow::Result<()> {
@@ -361,7 +446,7 @@ async fn run_shift() -> anyhow::Result<()> {
 
 /// The full picture of a shift in progress.
 fn describe(shift: &Shift, now: DateTime<Utc>) -> String {
-    let mut out = format!("Clocked in at {}.\n", clock(shift.entry.started_at));
+    let mut out = format!("Clocked in {}.\n", moment(shift.entry.started_at, now));
 
     if !shift.breaks.is_empty() {
         out.push_str("\nBreaks:\n");
@@ -448,6 +533,23 @@ fn explain(err: Error, typed: bool) -> anyhow::Error {
 /// A UTC instant as a local wall clock time.
 fn clock(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local).format("%H:%M").to_string()
+}
+
+/// A UTC instant as a local time with the day said whenever it is not today's: "at 17:00",
+/// "yesterday at 17:00", "on Mon 12 Oct at 17:00". A time read against a shift left open can
+/// land on an earlier day, and the reply is where the person sees which one it was.
+fn moment(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&Local);
+    let today = now.with_timezone(&Local).date_naive();
+    let time = local.format("%H:%M");
+
+    if local.date_naive() == today {
+        format!("at {time}")
+    } else if today.pred_opt() == Some(local.date_naive()) {
+        format!("yesterday at {time}")
+    } else {
+        format!("on {} at {time}", local.format("%a %-d %b"))
+    }
 }
 
 /// A duration as people say it: "8h 18m", "30m", "8h".
@@ -636,7 +738,7 @@ mod tests {
     fn a_shift_without_breaks_reports_only_how_long_it_has_run() {
         let shown = describe(&shift_at((8, 15), &[]), now_at(11, 35));
 
-        assert!(shown.starts_with("Clocked in at "), "got: {shown}");
+        assert!(shown.starts_with("Clocked in "), "got: {shown}");
         assert!(shown.contains("On shift 3h 20m."), "got: {shown}");
         assert!(!shown.contains("Breaks:"), "no breaks, no section: {shown}");
         assert!(
@@ -710,6 +812,95 @@ mod tests {
             clock_fault.contains("check the system time"),
             "got: {clock_fault}"
         );
+    }
+
+    /// Local wall-clock time at +02:00 on September `day`, as a UTC instant.
+    fn berlin(day: u32, h: u32, m: u32) -> DateTime<Utc> {
+        let zone = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 9, day).unwrap();
+        local_datetime(date, NaiveTime::from_hms_opt(h, m, 0).unwrap(), &zone).unwrap()
+    }
+
+    fn typed(
+        time: &str,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<DateTime<Utc>> {
+        let zone = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+        backdate(parse_clock_time(time).unwrap(), since, now, &zone)
+    }
+
+    #[test]
+    fn a_shift_left_open_overnight_closes_on_the_day_it_began() {
+        let started = berlin(21, 8, 0);
+        let now = berlin(22, 9, 30);
+
+        assert_eq!(
+            typed("17:00", Some(started), now).unwrap(),
+            berlin(21, 17, 0)
+        );
+    }
+
+    #[test]
+    fn a_night_shift_ends_the_morning_after() {
+        let started = berlin(21, 22, 0);
+        let now = berlin(22, 7, 0);
+
+        assert_eq!(
+            typed("06:00", Some(started), now).unwrap(),
+            berlin(22, 6, 0)
+        );
+    }
+
+    #[test]
+    fn a_time_before_the_anchor_today_is_left_for_the_repository_to_refuse() {
+        // Rolling 07:00 over to tomorrow would make it "still to come", which is not the
+        // mistake: it is before the shift began, and returning it as such lets that be said.
+        let started = berlin(22, 8, 0);
+        let now = berlin(22, 12, 0);
+
+        assert_eq!(
+            typed("07:00", Some(started), now).unwrap(),
+            berlin(22, 7, 0)
+        );
+    }
+
+    #[test]
+    fn a_time_still_to_come_is_refused() {
+        let now = berlin(22, 12, 0);
+
+        let err = typed("17:00", Some(berlin(22, 8, 0)), now).expect_err("later today");
+        assert!(err.to_string().contains("still to come"), "got: {err}");
+
+        let err = typed("17:00", None, now).expect_err("clocking in later today");
+        assert!(err.to_string().contains("still to come"), "got: {err}");
+    }
+
+    #[test]
+    fn clocking_in_reads_the_time_as_today() {
+        assert_eq!(
+            typed("08:15", None, berlin(22, 12, 0)).unwrap(),
+            berlin(22, 8, 15)
+        );
+    }
+
+    #[test]
+    fn recording_now_against_something_open_for_over_a_day_is_refused() {
+        let anchor = |at| Anchor {
+            at,
+            boundary: Boundary::ShiftStarted,
+        };
+        let now = berlin(22, 9, 0);
+
+        assert!(
+            left_open(anchor(berlin(21, 17, 0)), now).is_ok(),
+            "a night shift is fine"
+        );
+
+        let err = left_open(anchor(berlin(21, 8, 0)), now).expect_err("25 hours");
+        let err = err.to_string();
+        assert!(err.starts_with("the shift started "), "got: {err}");
+        assert!(err.contains("--time"), "should say how to fix it: {err}");
     }
 
     #[test]

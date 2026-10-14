@@ -28,7 +28,7 @@ cargo run -- db migrate    # apply pending migrations
 cargo run -- db info       # resolved database target + migration state
 cargo run -- register      # interactive; answers can be piped in for a quick check
 cargo run -- clockin       # also: clockout, break start, break end, shift
-cargo run -- clockin -t 08:15   # -t also works on `break start` / `break end`
+cargo run -- clockin -t 08:15   # -t also works on `clockout`, `break start` / `break end`
 ```
 
 Point the CLI at a throwaway database instead of the real one:
@@ -129,6 +129,12 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
   `time::local_datetime`, never `and_utc()` or a bare `from_local_datetime().unwrap()`: one
   local hour a year happens twice and one never happens, and it returns a `Result` for
   exactly that reason.
+- A typed time names no day, so the day comes from an anchor: today for `clockin`, otherwise
+  the first occurrence at or after the start of the shift (`clockout`, `break start`) or the
+  running break (`break end`), via `time::next_occurrence`. Anchor on the shift's start, not
+  its last event, so a time typed inside an earlier break is refused as `TooEarly` instead of
+  rolling over to the next day. Recording *now* against an anchor over a day old is refused
+  — that is a shift left open, not one worked.
 - Timestamps are ISO-8601 UTC text with column defaults on insert. `updated_at` is set
   explicitly by the repository, not by a trigger, because a trigger would have to be rewritten
   as a `plpgsql` function on Postgres.
