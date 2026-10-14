@@ -3,8 +3,8 @@
 pub mod validate;
 
 use chrono::NaiveDate;
-use sqlx::any::AnyRow;
 use sqlx::Row;
+use sqlx::any::AnyRow;
 
 use crate::db::Db;
 use crate::error::{Error, Result};
@@ -228,7 +228,10 @@ mod tests {
         let user = raw().parse(today()).expect("valid input");
         assert_eq!(user.given_name, "Max");
         assert_eq!(user.personnel_number, "P-0001");
-        assert_eq!(user.date_of_birth, NaiveDate::from_ymd_opt(1990, 5, 17).unwrap());
+        assert_eq!(
+            user.date_of_birth,
+            NaiveDate::from_ymd_opt(1990, 5, 17).unwrap()
+        );
         assert_eq!(user.phone, None);
     }
 

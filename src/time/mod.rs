@@ -11,8 +11,8 @@
 //! neither precede nor outlive the shift it belongs to.
 
 use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
-use sqlx::any::AnyRow;
 use sqlx::Row;
+use sqlx::any::AnyRow;
 
 use crate::db::Db;
 use crate::error::{Error, Result};
@@ -438,10 +438,7 @@ mod tests {
     fn an_open_shift_counts_up_to_now_including_a_running_break() {
         let shift = Shift {
             entry: entry(at(8, 15), None),
-            breaks: vec![
-                taken(at(10, 0), Some(at(10, 15))),
-                taken(at(12, 30), None),
-            ],
+            breaks: vec![taken(at(10, 0), Some(at(10, 15))), taken(at(12, 30), None)],
         };
         let now = at(13, 0);
 
@@ -457,7 +454,10 @@ mod tests {
 
     #[test]
     fn an_open_shift_grows_as_time_passes() {
-        let shift = Shift { entry: entry(at(8, 15), None), breaks: vec![] };
+        let shift = Shift {
+            entry: entry(at(8, 15), None),
+            breaks: vec![],
+        };
 
         assert_eq!(shift.worked(at(9, 15)), TimeDelta::hours(1));
         assert_eq!(shift.worked(at(10, 15)), TimeDelta::hours(2));

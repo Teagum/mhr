@@ -72,10 +72,7 @@ pub fn date_of_birth(input: &str, today: NaiveDate) -> Result<NaiveDate> {
         })?;
 
     if date > today {
-        return Err(Invalid::new(
-            FIELD,
-            format!("{date} is in the future"),
-        ));
+        return Err(Invalid::new(FIELD, format!("{date} is in the future")));
     }
 
     Ok(date)
@@ -91,7 +88,10 @@ pub fn email(input: &str) -> Result<String> {
         return Err(Invalid::new(FIELD, "the email address cannot be empty"));
     }
     if value.chars().any(char::is_whitespace) {
-        return Err(Invalid::new(FIELD, "an email address cannot contain spaces"));
+        return Err(Invalid::new(
+            FIELD,
+            "an email address cannot contain spaces",
+        ));
     }
 
     let Some((local, domain)) = value.rsplit_once('@') else {
@@ -124,7 +124,10 @@ pub fn phone(input: &str) -> Result<Option<String>> {
         ));
     }
     if !value.chars().any(|c| c.is_ascii_digit()) {
-        return Err(Invalid::new(FIELD, "a phone number needs at least one digit"));
+        return Err(Invalid::new(
+            FIELD,
+            "a phone number needs at least one digit",
+        ));
     }
     Ok(Some(value.to_string()))
 }
@@ -163,7 +166,10 @@ mod tests {
     #[test]
     fn rejects_dates_that_are_not_dates_or_are_yet_to_happen() {
         for bad in ["", "yesterday", "1990/05/17", "2001-02-30", "2000-13-45"] {
-            assert!(date_of_birth(bad, today()).is_err(), "{bad:?} should be rejected");
+            assert!(
+                date_of_birth(bad, today()).is_err(),
+                "{bad:?} should be rejected"
+            );
         }
 
         let tomorrow = today().succ_opt().unwrap();
@@ -171,7 +177,10 @@ mod tests {
         assert!(err.message.contains("future"), "got: {}", err.message);
 
         // Today is a valid, if improbable, date of birth.
-        assert_eq!(date_of_birth(&today().to_string(), today()).unwrap(), today());
+        assert_eq!(
+            date_of_birth(&today().to_string(), today()).unwrap(),
+            today()
+        );
     }
 
     #[test]
@@ -189,7 +198,14 @@ mod tests {
 
     #[test]
     fn rejects_malformed_email_addresses() {
-        for bad in ["", "not-an-email", "@example.de", "max@", "max@example", "a b@c.de"] {
+        for bad in [
+            "",
+            "not-an-email",
+            "@example.de",
+            "max@",
+            "max@example",
+            "a b@c.de",
+        ] {
             assert!(email(bad).is_err(), "{bad:?} should be rejected");
         }
     }
@@ -198,8 +214,14 @@ mod tests {
     fn phone_is_optional_and_blank_means_absent() {
         assert_eq!(phone("").unwrap(), None);
         assert_eq!(phone("   \n").unwrap(), None);
-        assert_eq!(phone(" +49 30 123456 ").unwrap().as_deref(), Some("+49 30 123456"));
-        assert_eq!(phone("(030) 123-456").unwrap().as_deref(), Some("(030) 123-456"));
+        assert_eq!(
+            phone(" +49 30 123456 ").unwrap().as_deref(),
+            Some("+49 30 123456")
+        );
+        assert_eq!(
+            phone("(030) 123-456").unwrap().as_deref(),
+            Some("(030) 123-456")
+        );
     }
 
     #[test]

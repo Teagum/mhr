@@ -91,7 +91,10 @@ async fn migrate_creates_the_schema_and_is_idempotent() {
     t.db.migrate().await.expect("second migrate is a no-op");
 
     let after = t.db.migration_status().await.expect("status");
-    assert!(after.iter().all(|m| m.applied), "everything applied: {after:?}");
+    assert!(
+        after.iter().all(|m| m.applied),
+        "everything applied: {after:?}"
+    );
     assert_eq!(after[0].version, 1);
     assert_eq!(after[0].description, "create users");
 }
@@ -99,7 +102,9 @@ async fn migrate_creates_the_schema_and_is_idempotent() {
 #[tokio::test]
 async fn inserts_a_valid_user_and_fills_in_the_timestamps() {
     let t = TestDb::migrated().await;
-    insert(&t.db, NewUser::default()).await.expect("valid insert");
+    insert(&t.db, NewUser::default())
+        .await
+        .expect("valid insert");
 
     let row = sqlx::query(
         "SELECT id, given_name, family_name, date_of_birth, personnel_number, email, phone, \
@@ -111,17 +116,27 @@ async fn inserts_a_valid_user_and_fills_in_the_timestamps() {
     .await
     .expect("read back");
 
-    assert_eq!(row.get::<i64, _>("id"), 1, "INTEGER PRIMARY KEY autoassigns");
+    assert_eq!(
+        row.get::<i64, _>("id"),
+        1,
+        "INTEGER PRIMARY KEY autoassigns"
+    );
     assert_eq!(row.get::<String, _>("given_name"), "Max");
     assert_eq!(row.get::<String, _>("family_name"), "Mustermann");
     assert_eq!(row.get::<String, _>("date_of_birth"), "1990-05-17");
     assert_eq!(row.get::<String, _>("email"), "max.mustermann@example.de");
-    assert_eq!(row.get::<Option<String>, _>("phone").as_deref(), Some("+49 30 123456"));
+    assert_eq!(
+        row.get::<Option<String>, _>("phone").as_deref(),
+        Some("+49 30 123456")
+    );
 
     // Defaults, not application-supplied: ISO-8601 UTC, e.g. 2026-09-22T04:15:24Z.
     let created = row.get::<String, _>("created_at");
     assert_eq!(created.len(), 20, "unexpected created_at format: {created}");
-    assert!(created.ends_with('Z'), "created_at should be UTC: {created}");
+    assert!(
+        created.ends_with('Z'),
+        "created_at should be UTC: {created}"
+    );
     assert_eq!(row.get::<String, _>("updated_at"), created);
 }
 
@@ -173,7 +188,14 @@ async fn email_is_unique_regardless_of_case() {
 async fn rejects_dates_of_birth_that_are_not_real_iso_dates() {
     let t = TestDb::migrated().await;
 
-    for bad in ["2000-13-45", "2001-02-30", "1990-5-7", "17.05.1990", "yesterday", ""] {
+    for bad in [
+        "2000-13-45",
+        "2001-02-30",
+        "1990-5-7",
+        "17.05.1990",
+        "yesterday",
+        "",
+    ] {
         assert_rejected(
             insert(
                 &t.db,
@@ -188,7 +210,10 @@ async fn rejects_dates_of_birth_that_are_not_real_iso_dates() {
     }
 
     // Boundary-ish real dates must still pass.
-    for (i, good) in ["1900-01-01", "2000-02-29", "2026-09-22"].iter().enumerate() {
+    for (i, good) in ["1900-01-01", "2000-02-29", "2026-09-22"]
+        .iter()
+        .enumerate()
+    {
         insert(
             &t.db,
             NewUser {
@@ -211,19 +236,47 @@ async fn rejects_blank_required_text() {
     // `length(trim(x)) > 0` guard would have let through.
     for blank in ["", "   ", "\t", "\n", " \t\r\n "] {
         assert_rejected(
-            insert(&t.db, NewUser { given_name: blank, ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    given_name: blank,
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "given_name",
         );
         assert_rejected(
-            insert(&t.db, NewUser { family_name: blank, ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    family_name: blank,
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "family_name",
         );
         assert_rejected(
-            insert(&t.db, NewUser { personnel_number: blank, ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    personnel_number: blank,
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "personnel_number",
         );
         assert_rejected(
-            insert(&t.db, NewUser { phone: Some(blank), ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    phone: Some(blank),
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "phone",
         );
     }
@@ -235,11 +288,25 @@ async fn rejects_untrimmed_text_but_keeps_internal_spaces() {
 
     // Normalisation is the application's job; the table refuses to store the strays.
     assert_rejected(
-        insert(&t.db, NewUser { given_name: " Max", ..NewUser::default() }).await,
+        insert(
+            &t.db,
+            NewUser {
+                given_name: " Max",
+                ..NewUser::default()
+            },
+        )
+        .await,
         "given_name",
     );
     assert_rejected(
-        insert(&t.db, NewUser { family_name: "Mustermann\n", ..NewUser::default() }).await,
+        insert(
+            &t.db,
+            NewUser {
+                family_name: "Mustermann\n",
+                ..NewUser::default()
+            },
+        )
+        .await,
         "family_name",
     );
 
@@ -261,9 +328,22 @@ async fn rejects_untrimmed_text_but_keeps_internal_spaces() {
 async fn rejects_obviously_malformed_email() {
     let t = TestDb::migrated().await;
 
-    for bad in ["not-an-email", "@example.de", "max@", "max@example", "a@b.de "] {
+    for bad in [
+        "not-an-email",
+        "@example.de",
+        "max@",
+        "max@example",
+        "a@b.de ",
+    ] {
         assert_rejected(
-            insert(&t.db, NewUser { email: bad, ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    email: bad,
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "email LIKE",
         );
     }
@@ -292,9 +372,15 @@ async fn strict_typing_keeps_binary_out_of_text_columns() {
 async fn phone_is_optional() {
     let t = TestDb::migrated().await;
 
-    insert(&t.db, NewUser { phone: None, ..NewUser::default() })
-        .await
-        .expect("a user without a phone number is valid");
+    insert(
+        &t.db,
+        NewUser {
+            phone: None,
+            ..NewUser::default()
+        },
+    )
+    .await
+    .expect("a user without a phone number is valid");
 
     let phone = sqlx::query_scalar::<_, Option<String>>(
         "SELECT phone FROM users WHERE personnel_number = $1",
@@ -315,7 +401,14 @@ async fn an_absent_phone_number_is_null_and_only_null() {
     // of absence, or every later query needs to test for both.
     for not_absent in ["", " ", "\t"] {
         assert_rejected(
-            insert(&t.db, NewUser { phone: Some(not_absent), ..NewUser::default() }).await,
+            insert(
+                &t.db,
+                NewUser {
+                    phone: Some(not_absent),
+                    ..NewUser::default()
+                },
+            )
+            .await,
             "phone IS NULL OR",
         );
     }

@@ -30,18 +30,19 @@ pub fn resolve_url() -> Result<String> {
 
 /// Default path of the local SQLite database: `$XDG_DATA_HOME/mhr/mhr.db`.
 pub fn default_sqlite_path() -> Result<PathBuf> {
-    let base = match env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => {
-            let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or_else(|| {
+    let base =
+        match env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None => {
+                let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or_else(|| {
                 Error::Config(format!(
                     "cannot locate a data directory: neither XDG_DATA_HOME nor HOME is set; \
                      set {DATABASE_URL_ENV} to choose the database explicitly"
                 ))
             })?;
-            PathBuf::from(home).join(".local").join("share")
-        }
-    };
+                PathBuf::from(home).join(".local").join("share")
+            }
+        };
     Ok(base.join("mhr").join("mhr.db"))
 }
 
@@ -59,11 +60,8 @@ pub fn prepare_location(url: &str) -> Result<()> {
         return Ok(());
     };
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            fs::create_dir_all(parent).map_err(|e| {
-                Error::Config(format!("cannot create {}: {e}", parent.display()))
-            })
-        }
+        Some(parent) if !parent.as_os_str().is_empty() => fs::create_dir_all(parent)
+            .map_err(|e| Error::Config(format!("cannot create {}: {e}", parent.display()))),
         _ => Ok(()),
     }
 }
@@ -161,6 +159,10 @@ mod tests {
     fn default_path_follows_xdg_data_home() {
         // Guarded: this reads process-wide env, so it only checks the shape of the result.
         let path = default_sqlite_path().expect("HOME or XDG_DATA_HOME should be set");
-        assert!(path.ends_with(Path::new("mhr/mhr.db")), "got {}", path.display());
+        assert!(
+            path.ends_with(Path::new("mhr/mhr.db")),
+            "got {}",
+            path.display()
+        );
     }
 }

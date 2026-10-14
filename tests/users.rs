@@ -42,7 +42,11 @@ async fn insert_returns_the_stored_user() {
 
     assert_eq!(user.id, 1);
     assert_eq!(user.full_name(), "Max Mustermann");
-    assert_eq!(user.date_of_birth, dob(), "the date survives the text round trip");
+    assert_eq!(
+        user.date_of_birth,
+        dob(),
+        "the date survives the text round trip"
+    );
     assert_eq!(user.phone.as_deref(), Some("+49 30 123456"));
     assert!(user.created_at.ends_with('Z'), "got {}", user.created_at);
     assert_eq!(user.updated_at, user.created_at);
@@ -54,7 +58,10 @@ async fn a_user_without_a_phone_number_round_trips_as_none() {
     let users = Users::new(&t.db);
 
     let stored = users
-        .insert(&NewUser { phone: None, ..max() })
+        .insert(&NewUser {
+            phone: None,
+            ..max()
+        })
         .await
         .expect("insert");
     assert_eq!(stored.phone, None);
@@ -136,7 +143,10 @@ async fn schema_checks_still_backstop_a_hand_built_user() {
 
     // NewUser's fields are public, so validation can be bypassed. The table must not be.
     let err = Users::new(&t.db)
-        .insert(&NewUser { given_name: "  ".into(), ..max() })
+        .insert(&NewUser {
+            given_name: "  ".into(),
+            ..max()
+        })
         .await
         .expect_err("the CHECK constraint should reject this");
 

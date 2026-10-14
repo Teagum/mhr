@@ -52,7 +52,11 @@ async fn clocking_in_opens_a_shift() {
 
     let entry = entries.clock_in(&user, at(8, 15)).await.expect("clock in");
     assert_eq!(entry.user_id, user.id);
-    assert_eq!(entry.started_at, at(8, 15), "the timestamp survives the text round trip");
+    assert_eq!(
+        entry.started_at,
+        at(8, 15),
+        "the timestamp survives the text round trip"
+    );
     assert!(entry.is_open());
 
     let open = entries.open_entry(&user).await.expect("query");
@@ -84,7 +88,10 @@ async fn clocking_out_closes_the_shift_and_reports_the_time_worked() {
     let entries = TimeEntries::new(&t.db);
     entries.clock_in(&user, at(8, 15)).await.expect("clock in");
 
-    let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
+    let shift = entries
+        .clock_out(&user, at(17, 3))
+        .await
+        .expect("clock out");
     assert_eq!(shift.entry.ended_at, Some(at(17, 3)));
     assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528));
     assert_eq!(shift.break_time(at(23, 59)), TimeDelta::zero());
@@ -110,11 +117,17 @@ async fn breaks_are_subtracted_from_the_time_worked() {
     let entries = TimeEntries::new(&t.db);
 
     entries.clock_in(&user, at(8, 15)).await.expect("clock in");
-    entries.start_break(&user, at(10, 0)).await.expect("first break");
+    entries
+        .start_break(&user, at(10, 0))
+        .await
+        .expect("first break");
     entries.end_break(&user, at(10, 15)).await.expect("back");
     entries.start_break(&user, at(12, 30)).await.expect("lunch");
     entries.end_break(&user, at(13, 0)).await.expect("back");
-    let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
+    let shift = entries
+        .clock_out(&user, at(17, 3))
+        .await
+        .expect("clock out");
 
     assert_eq!(shift.breaks.len(), 2, "a shift may have several breaks");
     assert_eq!(shift.break_time(at(23, 59)), TimeDelta::minutes(45));
@@ -160,7 +173,10 @@ async fn clocking_out_is_refused_while_a_break_is_open() {
     // The shift is untouched, so ending the break and retrying works.
     assert!(entries.open_entry(&user).await.expect("query").is_some());
     entries.end_break(&user, at(13, 0)).await.expect("back");
-    let shift = entries.clock_out(&user, at(17, 3)).await.expect("clock out");
+    let shift = entries
+        .clock_out(&user, at(17, 3))
+        .await
+        .expect("clock out");
     assert_eq!(shift.worked(at(23, 59)), TimeDelta::minutes(528 - 30));
 }
 
@@ -171,17 +187,26 @@ async fn break_commands_need_an_open_shift() {
     let entries = TimeEntries::new(&t.db);
 
     assert!(matches!(
-        entries.start_break(&user, at(12, 30)).await.expect_err("not clocked in"),
+        entries
+            .start_break(&user, at(12, 30))
+            .await
+            .expect_err("not clocked in"),
         Error::NotClockedIn
     ));
     assert!(matches!(
-        entries.end_break(&user, at(13, 0)).await.expect_err("not clocked in"),
+        entries
+            .end_break(&user, at(13, 0))
+            .await
+            .expect_err("not clocked in"),
         Error::NotClockedIn
     ));
 
     entries.clock_in(&user, at(8, 15)).await.expect("clock in");
     assert!(matches!(
-        entries.end_break(&user, at(13, 0)).await.expect_err("no break running"),
+        entries
+            .end_break(&user, at(13, 0))
+            .await
+            .expect_err("no break running"),
         Error::NotOnBreak
     ));
 }
@@ -225,19 +250,31 @@ async fn a_clock_that_went_backwards_is_explained_rather_than_dumped() {
     entries.clock_in(&user, at(8, 15)).await.expect("clock in");
 
     // The system clock was corrected backwards mid-shift.
-    match entries.clock_out(&user, at(7, 0)).await.expect_err("ends before it starts") {
+    match entries
+        .clock_out(&user, at(7, 0))
+        .await
+        .expect_err("ends before it starts")
+    {
         Error::ClockWentBackwards { since } => assert_eq!(since, at(8, 15)),
         other => panic!("expected ClockWentBackwards, got: {other}"),
     }
 
     entries.start_break(&user, at(12, 30)).await.expect("break");
-    match entries.end_break(&user, at(12, 0)).await.expect_err("ends before it starts") {
+    match entries
+        .end_break(&user, at(12, 0))
+        .await
+        .expect_err("ends before it starts")
+    {
         Error::ClockWentBackwards { since } => assert_eq!(since, at(12, 30)),
         other => panic!("expected ClockWentBackwards, got: {other}"),
     }
 
     // Nothing was written: the shift and its break are still open.
-    let shift = entries.open_shift(&user).await.expect("query").expect("still open");
+    let shift = entries
+        .open_shift(&user)
+        .await
+        .expect("query")
+        .expect("still open");
     assert!(shift.entry.is_open());
     assert!(shift.open_break().is_some());
 }
@@ -259,7 +296,10 @@ mod backstops {
     async fn a_second_open_shift_for_one_user_is_refused() {
         let t = TestDb::migrated().await;
         let user = t.with_user(1).await;
-        TimeEntries::new(&t.db).clock_in(&user, at(8, 15)).await.expect("clock in");
+        TimeEntries::new(&t.db)
+            .clock_in(&user, at(8, 15))
+            .await
+            .expect("clock in");
 
         let message = raw(
             &t.db,

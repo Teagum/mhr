@@ -9,8 +9,8 @@ use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, Utc};
 use clap::{Parser, Subcommand};
 use mhr::db::config;
-use mhr::time::{local_datetime, Shift, TimeEntries};
-use mhr::users::{validate, Invalid, NewUser, Users};
+use mhr::time::{Shift, TimeEntries, local_datetime};
+use mhr::users::{Invalid, NewUser, Users, validate};
 use mhr::{Db, Error};
 
 #[derive(Debug, Parser)]
@@ -184,7 +184,13 @@ fn prompt_for_user<R: BufRead, W: Write>(
             validate::personnel_number,
         )?,
         email: ask(input, output, "Email address", None, validate::email)?,
-        phone: ask(input, output, "Phone number", Some("optional"), validate::phone)?,
+        phone: ask(
+            input,
+            output,
+            "Phone number",
+            Some("optional"),
+            validate::phone,
+        )?,
     })
 }
 
@@ -433,37 +439,66 @@ mod tests {
 
     #[test]
     fn asks_for_every_field_in_order() {
-        let (user, shown) = run("Max\nMustermann\n1990-05-17\nP-0001\nmax@example.de\n+49 30 123456\n")
-            .expect("all answers valid");
+        let (user, shown) =
+            run("Max\nMustermann\n1990-05-17\nP-0001\nmax@example.de\n+49 30 123456\n")
+                .expect("all answers valid");
 
         assert_eq!(user.given_name, "Max");
         assert_eq!(user.family_name, "Mustermann");
-        assert_eq!(user.date_of_birth, NaiveDate::from_ymd_opt(1990, 5, 17).unwrap());
+        assert_eq!(
+            user.date_of_birth,
+            NaiveDate::from_ymd_opt(1990, 5, 17).unwrap()
+        );
         assert_eq!(user.personnel_number, "P-0001");
         assert_eq!(user.email, "max@example.de");
         assert_eq!(user.phone.as_deref(), Some("+49 30 123456"));
 
-        let labels: Vec<_> = ["First name", "Surname", "Date of birth", "Personnel number", "Email address", "Phone number"]
-            .iter()
-            .map(|l| shown.find(l).unwrap_or_else(|| panic!("{l} was never asked for")))
-            .collect();
-        assert!(labels.windows(2).all(|w| w[0] < w[1]), "asked out of order: {shown}");
-        assert!(shown.contains("Phone number (optional)"), "phone should be marked optional");
+        let labels: Vec<_> = [
+            "First name",
+            "Surname",
+            "Date of birth",
+            "Personnel number",
+            "Email address",
+            "Phone number",
+        ]
+        .iter()
+        .map(|l| {
+            shown
+                .find(l)
+                .unwrap_or_else(|| panic!("{l} was never asked for"))
+        })
+        .collect();
+        assert!(
+            labels.windows(2).all(|w| w[0] < w[1]),
+            "asked out of order: {shown}"
+        );
+        assert!(
+            shown.contains("Phone number (optional)"),
+            "phone should be marked optional"
+        );
     }
 
     #[test]
     fn repeats_a_question_until_the_answer_is_usable() {
-        let (user, shown) = run(
-            "\nMax\nMustermann\nyesterday\n1990-05-17\nP-0001\nnonsense\nmax@example.de\n\n",
-        )
-        .expect("eventually valid");
+        let (user, shown) =
+            run("\nMax\nMustermann\nyesterday\n1990-05-17\nP-0001\nnonsense\nmax@example.de\n\n")
+                .expect("eventually valid");
 
-        assert_eq!(user.given_name, "Max", "the blank first name was not accepted");
-        assert_eq!(user.date_of_birth, NaiveDate::from_ymd_opt(1990, 5, 17).unwrap());
+        assert_eq!(
+            user.given_name, "Max",
+            "the blank first name was not accepted"
+        );
+        assert_eq!(
+            user.date_of_birth,
+            NaiveDate::from_ymd_opt(1990, 5, 17).unwrap()
+        );
         assert_eq!(user.email, "max@example.de");
         assert_eq!(user.phone, None, "a blank phone number ends the form");
 
-        assert!(shown.contains("cannot be empty"), "no reason given: {shown}");
+        assert!(
+            shown.contains("cannot be empty"),
+            "no reason given: {shown}"
+        );
         assert!(shown.contains("not a date"), "no reason given: {shown}");
         assert!(shown.contains("has no @"), "no reason given: {shown}");
     }
@@ -476,15 +511,34 @@ mod tests {
         assert_eq!(parse_clock_time("14:56"), Ok(at(14, 56)));
         assert_eq!(parse_clock_time("00:00"), Ok(at(0, 0)));
         assert_eq!(parse_clock_time("23:59"), Ok(at(23, 59)));
-        assert_eq!(parse_clock_time("3:14"), Ok(at(3, 14)), "a bare hour is fine");
-        assert_eq!(parse_clock_time(" 8:15 "), Ok(at(8, 15)), "surrounding space is trimmed");
+        assert_eq!(
+            parse_clock_time("3:14"),
+            Ok(at(3, 14)),
+            "a bare hour is fine"
+        );
+        assert_eq!(
+            parse_clock_time(" 8:15 "),
+            Ok(at(8, 15)),
+            "surrounding space is trimmed"
+        );
     }
 
     #[test]
     fn times_that_are_not_times_are_rejected_with_an_example() {
-        for bad in ["25:00", "14:60", "1456", "2:30pm", "", "half eight", "14:56:30"] {
+        for bad in [
+            "25:00",
+            "14:60",
+            "1456",
+            "2:30pm",
+            "",
+            "half eight",
+            "14:56:30",
+        ] {
             let err = parse_clock_time(bad).expect_err(&format!("{bad:?} should be rejected"));
-            assert!(err.contains("08:15"), "the message should show the shape: {err}");
+            assert!(
+                err.contains("08:15"),
+                "the message should show the shape: {err}"
+            );
         }
     }
 
@@ -544,16 +598,26 @@ mod tests {
         assert!(shown.starts_with("Clocked in at "), "got: {shown}");
         assert!(shown.contains("On shift 3h 20m."), "got: {shown}");
         assert!(!shown.contains("Breaks:"), "no breaks, no section: {shown}");
-        assert!(!shown.contains("break)"), "worked equals elapsed, so do not repeat it");
+        assert!(
+            !shown.contains("break)"),
+            "worked equals elapsed, so do not repeat it"
+        );
     }
 
     #[test]
     fn a_shift_lists_its_breaks_and_nets_them_off() {
-        let shift = shift_at((8, 15), &[((10, 0), Some((10, 15))), ((12, 30), Some((13, 0)))]);
+        let shift = shift_at(
+            (8, 15),
+            &[((10, 0), Some((10, 15))), ((12, 30), Some((13, 0)))],
+        );
         let shown = describe(&shift, now_at(17, 3));
 
         assert!(shown.contains("Breaks:"), "got: {shown}");
-        assert_eq!(shown.matches(" - ").count(), 2, "one line per break: {shown}");
+        assert_eq!(
+            shown.matches(" - ").count(),
+            2,
+            "one line per break: {shown}"
+        );
         assert!(shown.contains("15m"), "got: {shown}");
         assert!(shown.contains("30m"), "got: {shown}");
         assert!(
@@ -567,7 +631,10 @@ mod tests {
         let shift = shift_at((8, 15), &[((10, 0), Some((10, 15))), ((12, 30), None)]);
         let shown = describe(&shift, now_at(13, 0));
 
-        assert!(shown.contains("ongoing"), "the running break is marked: {shown}");
+        assert!(
+            shown.contains("ongoing"),
+            "the running break is marked: {shown}"
+        );
         // 15m finished + 30m still running.
         assert!(
             shown.contains("On shift 4h 45m, worked 4h (45m break)."),
@@ -603,7 +670,10 @@ mod tests {
         };
 
         let later = started + TimeDelta::hours(24);
-        let without = Shift { entry: entry.clone(), breaks: vec![] };
+        let without = Shift {
+            entry: entry.clone(),
+            breaks: vec![],
+        };
         assert_eq!(summarise(&without, later), "Worked 8h 48m.");
 
         let with = Shift {

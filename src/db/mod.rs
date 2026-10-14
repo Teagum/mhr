@@ -16,9 +16,9 @@ pub mod config;
 
 use std::collections::HashSet;
 
+use sqlx::AnyPool;
 use sqlx::any::AnyPoolOptions;
 use sqlx::migrate::Migrator;
-use sqlx::AnyPool;
 
 use crate::error::Result;
 
@@ -91,9 +91,10 @@ impl Db {
     /// Read with plain SQL rather than sqlx's `Migrate` trait, whose method signatures move
     /// between releases. `_sqlx_migrations` is sqlx's own bookkeeping table.
     async fn applied_versions(&self) -> Result<HashSet<i64>> {
-        let result = sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success")
-            .fetch_all(&self.pool)
-            .await;
+        let result =
+            sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success")
+                .fetch_all(&self.pool)
+                .await;
         match result {
             Ok(versions) => Ok(versions.into_iter().collect()),
             // The table only exists once something has been migrated.
