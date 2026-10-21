@@ -40,6 +40,13 @@ Point the CLI at a throwaway database instead of the real one:
 MHR_DATABASE_URL="sqlite:///tmp/scratch.db?mode=rwc" cargo run -- db migrate
 ```
 
+## Branching
+
+- Implement every new feature on its own dedicated branch, never directly on `dev` or `main`.
+- Once the feature is finished, commit it to `dev`.
+- Then merge `dev` into `main` with a merge commit (`git merge --no-ff dev`), never a
+  fast-forward or squash, so every feature stays visible in `main`'s history.
+
 ## Architecture
 
 `src/lib.rs` is the whole application; `src/main.rs` is a thin clap front end that parses
