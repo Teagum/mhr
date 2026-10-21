@@ -241,6 +241,37 @@ impl<'a> TimeEntries<'a> {
         Ok(Some(Shift { entry, breaks }))
     }
 
+    /// The user's shifts that started at or after `from` and before `to`, with their breaks,
+    /// oldest first. A shift belongs to the span it started in, wherever it ends -- even if
+    /// it is still running.
+    pub async fn shifts_started_between(
+        &self,
+        user: &User,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<Shift>> {
+        // Lexical order is chronological for fixed-width UTC timestamps.
+        let rows = sqlx::query(
+            "SELECT id, user_id, started_at, ended_at, created_at, updated_at \
+             FROM time_entries \
+             WHERE user_id = $1 AND started_at >= $2 AND started_at < $3 \
+             ORDER BY started_at, id",
+        )
+        .bind(user.id)
+        .bind(format_timestamp(from))
+        .bind(format_timestamp(to))
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let mut shifts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let entry = to_entry(row)?;
+            let breaks = self.breaks_for(entry.id).await?;
+            shifts.push(Shift { entry, breaks });
+        }
+        Ok(shifts)
+    }
+
     /// When the user's most recent finished shift ended, if they have one.
     async fn last_shift_end(&self, user: &User) -> Result<Option<DateTime<Utc>>> {
         // Lexical order is chronological for fixed-width UTC timestamps.

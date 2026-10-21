@@ -7,9 +7,10 @@ use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use mhr::contracts::{self, Centihours, Contract, Contracts, NewContract};
 use mhr::db::config;
+use mhr::stats::{self, Week, WeeklyStats};
 use mhr::time::{Shift, TimeEntries, local_datetime, next_occurrence};
 use mhr::users::{Invalid, NewUser, Users, validate};
 use mhr::{Boundary, Db, Error};
@@ -59,6 +60,39 @@ enum Command {
         #[command(subcommand)]
         command: ContractCommand,
     },
+
+    /// Work-time statistics: worked time against the contracts, means, start and end times
+    Stats(StatsArgs),
+}
+
+/// `mhr stats`: which span to report on. Only the week exists so far.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("scope").args(["weekly", "monthly", "daily"])))]
+struct StatsArgs {
+    /// Report on a week, Monday to Sunday (the default)
+    #[arg(short, long)]
+    weekly: bool,
+    /// Report on a month (not implemented yet)
+    #[arg(short, long)]
+    monthly: bool,
+    /// Report on a day (not implemented yet)
+    #[arg(short, long)]
+    daily: bool,
+    /// Go back this many weeks: 0 is this week, 1 is last week
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    ago: u32,
+}
+
+impl StatsArgs {
+    /// The week to report on, counted back from `today` -- or an error for a scope that is
+    /// not built yet, decided before anything is read.
+    fn week(&self, today: NaiveDate) -> anyhow::Result<Week> {
+        anyhow::ensure!(!self.monthly, "monthly stats are not implemented yet");
+        anyhow::ensure!(!self.daily, "daily stats are not implemented yet");
+        Week::containing(today)
+            .earlier(self.ago)
+            .with_context(|| format!("{} weeks ago is before the calendar begins", self.ago))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Shift => run_shift().await,
         Command::Break { command } => run_break(command).await,
         Command::Contract { command } => run_contract(command).await,
+        Command::Stats(args) => run_stats(args).await,
     }
 }
 
@@ -628,6 +663,130 @@ fn list(all: &[Contract], today: NaiveDate) -> String {
         )),
     }
     out
+}
+
+async fn run_stats(args: StatsArgs) -> anyhow::Result<()> {
+    let week = args.week(Local::now().date_naive())?;
+    let (db, user) = current_context().await?;
+    let (from, to) = week.bounds(&Local)?;
+    let shifts = TimeEntries::new(&db)
+        .shifts_started_between(&user, from, to)
+        .await?;
+    let contracts = Contracts::new(&db).for_user(&user).await?;
+    db.close().await;
+
+    let stats = stats::weekly(week, &shifts, &contracts, Utc::now(), &Local);
+    print!("{}", report(&stats));
+    Ok(())
+}
+
+/// Column width of the labels down the left of the report.
+const LABEL: usize = 13;
+
+/// The week at a glance: worked against owed, then what a typical day looked like.
+fn report(stats: &WeeklyStats) -> String {
+    let week = stats.week;
+    let mut out = format!(
+        "Week {} of {} ({} - {})",
+        week.number(),
+        week.year(),
+        week.monday().format("%a %-d %b"),
+        week.sunday().format("%a %-d %b %Y"),
+    );
+    if stats.running {
+        out.push_str(", a shift still running");
+    }
+    out.push_str(".\n\n");
+
+    if stats.shifts == 0 {
+        out.push_str("No shifts recorded this week.\n");
+    } else {
+        out.push_str(&format!(
+            "{:<LABEL$}{} on {} ({})\n",
+            "Worked",
+            humanize(stats.worked),
+            count(stats.days_worked, "day"),
+            count(stats.shifts, "shift"),
+        ));
+    }
+
+    if stats.contracts.is_empty() {
+        out.push_str("No contract in force this week.\n");
+    } else {
+        for (i, share) in stats.contracts.iter().enumerate() {
+            let label = if i == 0 { "Contracts" } else { "" };
+            let contract = &share.contract;
+            out.push_str(&format!(
+                "{label:<LABEL$}#{:<3} {:>3} % {:>6} h/week  {}/5 days {:>6} h\n",
+                contract.id,
+                contract.factor,
+                contract.weekly_hours.to_string(),
+                share.days_in_force,
+                share.hours.to_string(),
+            ));
+        }
+        out.push_str(&format!("{:<LABEL$}{} h\n", "Target", stats.target));
+        out.push_str(&format!(
+            "{:<LABEL$}{}\n",
+            "Difference",
+            signed(stats.difference())
+        ));
+    }
+
+    if let (Some(worked), Some(taken)) = (stats.mean_worked, stats.mean_break) {
+        let breaks = if taken.is_zero() {
+            "no break".to_string()
+        } else {
+            format!("{} break", humanize(taken))
+        };
+        out.push('\n');
+        out.push_str(&format!(
+            "{:<LABEL$}{} worked, {breaks}\n",
+            "Mean per day",
+            humanize(worked)
+        ));
+        out.push_str(&format!(
+            "{:<LABEL$}{}\n",
+            "Clock-in",
+            range(stats.earliest_start, stats.latest_start)
+        ));
+        out.push_str(&format!(
+            "{:<LABEL$}{}\n",
+            "Clock-out",
+            range(stats.earliest_end, stats.latest_end)
+        ));
+    }
+    out
+}
+
+/// "earliest 07:52 (Tue), latest 09:10 (Thu)", or "none yet" while every shift is running.
+fn range(earliest: Option<DateTime<Utc>>, latest: Option<DateTime<Utc>>) -> String {
+    let on_day = |at: DateTime<Utc>| at.with_timezone(&Local).format("%H:%M (%a)").to_string();
+    match (earliest, latest) {
+        (Some(earliest), Some(latest)) => {
+            format!("earliest {}, latest {}", on_day(earliest), on_day(latest))
+        }
+        _ => "none yet".to_string(),
+    }
+}
+
+/// "1 day", "4 days".
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// A difference with its sign: "+1h 41m", "-45m", "±0m" within a minute either way.
+/// `humanize` alone cannot do this: it reads anything not positive as "less than a minute".
+fn signed(difference: TimeDelta) -> String {
+    match difference.num_minutes() {
+        0 => "±0m".to_string(),
+        m if m > 0 => format!("+{}", humanize(difference)),
+        _ => format!("-{}", humanize(difference.abs())),
+    }
 }
 
 /// Re-render the errors that carry a bare UTC timestamp, so the reader sees their own clock.
@@ -1198,5 +1357,119 @@ mod tests {
 
         assert_eq!(list(&[], today()), "No contracts recorded.\n");
         assert!(list(&all[..1], today()).contains("No contract is in force today"));
+    }
+
+    fn stats_for(args: &[&str]) -> anyhow::Result<StatsArgs> {
+        let cli = Cli::try_parse_from([&["mhr", "stats"], args].concat())?;
+        match cli.command {
+            Command::Stats(stats) => Ok(stats),
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stats_are_weekly_unless_another_scope_is_asked_for() {
+        let monday = NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+
+        let week = stats_for(&[]).unwrap().week(today()).unwrap();
+        assert_eq!(week.monday(), monday);
+        let week = stats_for(&["-w"]).unwrap().week(today()).unwrap();
+        assert_eq!(week.monday(), monday);
+        let week = stats_for(&["--weekly", "--ago", "2"]).unwrap();
+        assert_eq!(
+            week.week(today()).unwrap().monday(),
+            NaiveDate::from_ymd_opt(2026, 9, 7).unwrap()
+        );
+
+        for (flag, scope) in [("-m", "monthly"), ("-d", "daily")] {
+            let err = stats_for(&[flag]).unwrap().week(today()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{scope} stats are not implemented yet")
+            );
+        }
+    }
+
+    #[test]
+    fn only_one_stats_scope_at_a_time() {
+        assert!(stats_for(&["-w", "-m"]).is_err());
+        assert!(stats_for(&["--monthly", "--daily"]).is_err());
+    }
+
+    #[test]
+    fn a_difference_carries_its_sign() {
+        assert_eq!(signed(TimeDelta::minutes(101)), "+1h 41m");
+        assert_eq!(signed(-TimeDelta::minutes(45)), "-45m");
+        assert_eq!(
+            signed(-TimeDelta::hours(38) - TimeDelta::minutes(30)),
+            "-38h 30m"
+        );
+        assert_eq!(signed(TimeDelta::seconds(-59)), "±0m");
+        assert_eq!(signed(TimeDelta::zero()), "±0m");
+    }
+
+    #[test]
+    fn the_weekly_report_sets_worked_time_against_the_contracts() {
+        let week = Week::containing(today());
+        let shifts = [
+            shift_at((8, 0), &[((12, 0), Some((12, 30)))]),
+            shift_at((9, 0), &[]),
+        ];
+        let contracts = [stored(2, 65, (7, 1), None), stored(3, 20, (9, 23), None)];
+        let stats = stats::weekly(week, &shifts, &contracts, now_at(16, 30), &chrono::Utc);
+        let shown = report(&stats);
+
+        assert!(shown.starts_with("Week 39 of 2026 ("), "got: {shown}");
+        assert!(shown.contains("a shift still running"), "got: {shown}");
+        // 8h + 7h30m, both counted to now and on the same day.
+        assert!(
+            shown.contains("15h 30m on 1 day (2 shifts)"),
+            "got: {shown}"
+        );
+        assert!(
+            shown.contains("#2    65 %  25.03 h/week  5/5 days  25.03 h"),
+            "got: {shown}"
+        );
+        // From Wednesday: 7.70 x 3/5.
+        assert!(
+            shown.contains("#3    20 %   7.70 h/week  3/5 days   4.62 h"),
+            "got: {shown}"
+        );
+        assert!(shown.contains("Target       29.65 h"), "got: {shown}");
+        // 15h 30m - 29h 39m.
+        assert!(shown.contains("Difference   -14h 9m"), "got: {shown}");
+        assert!(shown.contains("15h 30m worked, 30m break"), "got: {shown}");
+        assert!(shown.contains("Clock-out    none yet"), "got: {shown}");
+    }
+
+    #[test]
+    fn an_empty_week_says_so_and_still_shows_what_is_owed() {
+        let week = Week::containing(today());
+        let contracts = [stored(1, 100, (1, 1), None)];
+        let shown = report(&stats::weekly(
+            week,
+            &[],
+            &contracts,
+            now_at(12, 0),
+            &chrono::Utc,
+        ));
+
+        assert!(
+            shown.contains("No shifts recorded this week."),
+            "got: {shown}"
+        );
+        assert!(shown.contains("Target       38.50 h"), "got: {shown}");
+        assert!(shown.contains("Difference   -38h 30m"), "got: {shown}");
+        assert!(!shown.contains("Mean"), "nothing to average: {shown}");
+
+        let shown = report(&stats::weekly(week, &[], &[], now_at(12, 0), &chrono::Utc));
+        assert!(
+            shown.contains("No contract in force this week."),
+            "got: {shown}"
+        );
+        assert!(
+            !shown.contains("Difference"),
+            "nothing to compare with: {shown}"
+        );
     }
 }

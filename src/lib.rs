@@ -9,6 +9,7 @@
 pub mod contracts;
 pub mod db;
 pub mod error;
+pub mod stats;
 pub mod time;
 pub mod users;
 

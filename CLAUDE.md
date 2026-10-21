@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `mhr` is a modular human resource system. Each functional area is one CLI subcommand
 (`mhr <module>`) backed by a module in the library. `mhr register` and time tracking
 (`clockin` / `clockout` / `break start` / `break end`) and work-time contracts
-(`contract add` / `contract list`) work; `mhr db migrate` / `db info` manage the schema.
+(`contract add` / `contract list`) work, as do weekly statistics (`stats`); `mhr db
+migrate` / `db info` manage the schema.
 
 There is no authentication. `Users::current()` stands in for it and returns the single
 registered user, erroring rather than guessing if there are none or several. It is the only
@@ -30,6 +31,7 @@ cargo run -- register      # interactive; answers can be piped in for a quick ch
 cargo run -- clockin       # also: clockout, break start, break end, shift
 cargo run -- clockin -t 08:15   # -t also works on `clockout`, `break start` / `break end`
 cargo run -- contract add  # interactive, like register; also: contract list
+cargo run -- stats         # this week; -w (default), --ago N; -m / -d not built yet
 ```
 
 Point the CLI at a throwaway database instead of the real one:
@@ -155,6 +157,12 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
   `vacation_days BETWEEN 0 AND full_time_vacation_days` and not the formula: SQLite cannot
   alter a CHECK, so a formula in the schema would turn the coming change into a table
   rebuild. Keep the rule in Rust until it is settled.
+- Statistics (`src/stats/`) are pure functions over shifts and contracts the caller has
+  read, taking `now` and the zone like everything else. A week is the local ISO week. A shift
+  counts wholly on the local day it *started* and is never split, and one still running
+  counts to now. A contract owes `weekly_hours × workdays in force / 5`, rounded half up in
+  centihours. Means are per day worked, not per shift. Earliest and latest compare the local
+  time of day, so a night shift's 06:00 clock-out is the earliest one.
 - Timestamps are ISO-8601 UTC text with column defaults on insert. `updated_at` is set
   explicitly by the repository, not by a trigger, because a trigger would have to be rewritten
   as a `plpgsql` function on Postgres.

@@ -15,7 +15,7 @@ pub mod validate;
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, TimeDelta};
 use sqlx::Row;
 use sqlx::any::AnyRow;
 
@@ -38,6 +38,13 @@ pub const FULL_TIME_VACATION_DAYS: u16 = 30;
 /// 25.03. Parsing and display therefore never go through `f64` either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Centihours(pub i64);
+
+impl Centihours {
+    /// As a length of time. Exact: a hundredth of an hour is 36 seconds.
+    pub fn as_duration(self) -> TimeDelta {
+        TimeDelta::seconds(self.0 * 36)
+    }
+}
 
 impl std::ops::Add for Centihours {
     type Output = Self;

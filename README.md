@@ -25,7 +25,7 @@ rather than a rewrite of every query site.
 
 ## Status
 
-Early. Three modules work end to end:
+Early. Four modules work end to end:
 
 - **`mhr register`** — prompts for first name, surname, date of birth, personnel number,
   email address and phone number, and writes a row to the `users` table. The phone number is
@@ -45,6 +45,12 @@ Early. Three modules work end to end:
   default). The weekly hours follow from the factor, rounded half up to the hundredth — 65 %
   is 25.03 h — and so does the vacation, provisionally rounded up to whole days. A person may
   hold several contracts at once; `list` marks those in force today and totals their hours.
+- **`mhr stats`** — how a week went: time worked against what the contracts owe, mean
+  worked and break time per day worked, and the earliest and latest clock-in and clock-out.
+  A contract in force for only part of the week owes its share of the workdays (three
+  fifths if it starts on a Wednesday). A shift counts in the week it started, and one still
+  running counts up to now. `--ago 1` shows last week. `-w` is the default scope; `-m`
+  (monthly) and `-d` (daily) are reserved but not built yet.
 
 Underneath them sit the library/binary split, the portable database layer, versioned embedded
 migrations, and the `users`, `time_entries`, `breaks` and `contracts` tables.
@@ -69,6 +75,7 @@ cargo run -- shift         # where the current shift stands
 cargo run -- clockout      # Worked 7h 15m (45m break).
 cargo run -- contract add  # record a work-time contract
 cargo run -- contract list # every contract, those in force today marked
+cargo run -- stats         # this week against the contracts (`--ago 1`: last week)
 cargo run -- db info       # show where the database lives and its migration state
 ```
 
