@@ -25,7 +25,7 @@ rather than a rewrite of every query site.
 
 ## Status
 
-Early. Two modules work end to end:
+Early. Three modules work end to end:
 
 - **`mhr register`** — prompts for first name, surname, date of birth, personnel number,
   email address and phone number, and writes a row to the `users` table. The phone number is
@@ -40,9 +40,14 @@ Early. Two modules work end to end:
   against a shift or break that began more than a day ago.
   **`mhr shift`** shows the shift in progress: when it started, the breaks so far, and how
   long you have been on it.
+- **`mhr contract add` / `mhr contract list`** — records work-time contracts: start date,
+  optional end date, and a part-time factor in percent of full time (38.5 hours a week by
+  default). The weekly hours follow from the factor, rounded half up to the hundredth — 65 %
+  is 25.03 h — and so does the vacation, provisionally rounded up to whole days. A person may
+  hold several contracts at once; `list` marks those in force today and totals their hours.
 
 Underneath them sit the library/binary split, the portable database layer, versioned embedded
-migrations, and the `users`, `time_entries` and `breaks` tables.
+migrations, and the `users`, `time_entries`, `breaks` and `contracts` tables.
 
 There is no login yet. mhr assumes **one registered user** and records everything against
 them; if a second person is registered, the commands stop rather than guess. That assumption
@@ -62,6 +67,8 @@ cargo run -- break start   # ...and pause it
 cargo run -- break end
 cargo run -- shift         # where the current shift stands
 cargo run -- clockout      # Worked 7h 15m (45m break).
+cargo run -- contract add  # record a work-time contract
+cargo run -- contract list # every contract, those in force today marked
 cargo run -- db info       # show where the database lives and its migration state
 ```
 

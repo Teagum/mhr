@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `mhr` is a modular human resource system. Each functional area is one CLI subcommand
 (`mhr <module>`) backed by a module in the library. `mhr register` and time tracking
-(`clockin` / `clockout` / `break start` / `break end`) work; `mhr db migrate` / `db info`
-manage the schema.
+(`clockin` / `clockout` / `break start` / `break end`) and work-time contracts
+(`contract add` / `contract list`) work; `mhr db migrate` / `db info` manage the schema.
 
 There is no authentication. `Users::current()` stands in for it and returns the single
 registered user, erroring rather than guessing if there are none or several. It is the only
@@ -29,6 +29,7 @@ cargo run -- db info       # resolved database target + migration state
 cargo run -- register      # interactive; answers can be piped in for a quick check
 cargo run -- clockin       # also: clockout, break start, break end, shift
 cargo run -- clockin -t 08:15   # -t also works on `clockout`, `break start` / `break end`
+cargo run -- contract add  # interactive, like register; also: contract list
 ```
 
 Point the CLI at a throwaway database instead of the real one:
@@ -135,6 +136,25 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
   its last event, so a time typed inside an earlier break is refused as `TooEarly` instead of
   rolling over to the next day. Recording *now* against an anchor over a day old is refused
   — that is a shift left open, not one worked.
+- Quantities that must be exact are integers in their smallest unit, never floats. Hours are
+  centihours (`Centihours`, 38.5 h = `3850`): 65 % of 38.5 is 25.025, which a float holds as
+  25.02499… and rounds to 25.02 instead of the contract's 25.03. Parse and display them
+  without going through `f64`.
+- A value derived from others on the same row (a contract's weekly hours) is still stored,
+  so the record says what was agreed, but computed by the repository on insert — the `New*`
+  type carries only the inputs — and pinned by a CHECK restating the formula. Change the Rust
+  function and the CHECK together.
+- Bases a derived value is computed from (full-time hours, full-time vacation) are
+  snapshotted on each contract rather than read from a constant, so a later change of
+  company standard does not reinterpret existing contracts.
+- Contracts may overlap, so there is no uniqueness or overlap constraint, and "active" is
+  not a column: it is `start_date <= day` and `end_date` NULL or `>= day`, both inclusive.
+- **Vacation is provisional and will change.** `contracts::vacation_days` is
+  `ceil(full_time_vacation_days × factor / 100)` for now, but real entitlement depends on
+  conditions outside the contract. That is why the table checks only
+  `vacation_days BETWEEN 0 AND full_time_vacation_days` and not the formula: SQLite cannot
+  alter a CHECK, so a formula in the schema would turn the coming change into a table
+  rebuild. Keep the rule in Rust until it is settled.
 - Timestamps are ISO-8601 UTC text with column defaults on insert. `updated_at` is set
   explicitly by the repository, not by a trigger, because a trigger would have to be rewritten
   as a `plpgsql` function on Postgres.

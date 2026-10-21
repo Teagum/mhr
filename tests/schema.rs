@@ -1,4 +1,4 @@
-//! Behaviour of the `users` schema.
+//! Behaviour of the `users` and `contracts` schema.
 //!
 //! Every statement here uses `$N` placeholders, so the suite doubles as a check that the
 //! portable parameter syntax really works through the driver-agnostic `Any` pool.
@@ -412,4 +412,259 @@ async fn an_absent_phone_number_is_null_and_only_null() {
             "phone IS NULL OR",
         );
     }
+}
+
+const INSERT_CONTRACT: &str = "INSERT INTO contracts \
+     (user_id, start_date, end_date, factor, full_time_centihours, weekly_centihours, \
+      full_time_vacation_days, vacation_days) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+
+/// A valid contract row: 65 % of 38.5 h is 25.03 h, and of 30 days, 20.
+struct NewContract<'a> {
+    start_date: &'a str,
+    end_date: Option<&'a str>,
+    factor: i64,
+    full_time_centihours: i64,
+    weekly_centihours: i64,
+    full_time_vacation_days: i64,
+    vacation_days: i64,
+}
+
+impl Default for NewContract<'_> {
+    fn default() -> Self {
+        Self {
+            start_date: "2026-11-01",
+            end_date: None,
+            factor: 65,
+            full_time_centihours: 3850,
+            weekly_centihours: 2503,
+            full_time_vacation_days: 30,
+            vacation_days: 20,
+        }
+    }
+}
+
+/// A migrated database with one user to hang contracts on, and that user's id.
+async fn with_user() -> (TestDb, i64) {
+    let t = TestDb::migrated().await;
+    insert(&t.db, NewUser::default()).await.expect("user");
+    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM users")
+        .fetch_one(t.db.pool())
+        .await
+        .expect("user id");
+    (t, id)
+}
+
+async fn insert_contract(db: &Db, user_id: i64, c: NewContract<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(INSERT_CONTRACT)
+        .bind(user_id)
+        .bind(c.start_date)
+        .bind(c.end_date)
+        .bind(c.factor)
+        .bind(c.full_time_centihours)
+        .bind(c.weekly_centihours)
+        .bind(c.full_time_vacation_days)
+        .bind(c.vacation_days)
+        .execute(db.pool())
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn a_valid_contract_is_accepted_open_ended_and_overlapping() {
+    let (t, user) = with_user().await;
+
+    insert_contract(&t.db, user, NewContract::default())
+        .await
+        .expect("an open-ended contract is valid");
+
+    // Overlapping the first, as a second job with the same employer would.
+    insert_contract(
+        &t.db,
+        user,
+        NewContract {
+            start_date: "2026-12-01",
+            end_date: Some("2027-05-31"),
+            factor: 20,
+            weekly_centihours: 770,
+            vacation_days: 6,
+            ..NewContract::default()
+        },
+    )
+    .await
+    .expect("overlapping contracts are allowed");
+
+    let full_time = sqlx::query_scalar::<_, i64>(
+        "SELECT full_time_centihours FROM contracts WHERE factor = $1",
+    )
+    .bind(65_i64)
+    .fetch_one(t.db.pool())
+    .await
+    .expect("read back");
+    assert_eq!(full_time, 3850);
+}
+
+#[tokio::test]
+async fn contract_dates_must_be_real_iso_dates() {
+    let (t, user) = with_user().await;
+
+    for bad in ["2026-13-01", "2026-02-30", "01.11.2026", "2026-11-1"] {
+        assert_rejected(
+            insert_contract(
+                &t.db,
+                user,
+                NewContract {
+                    start_date: bad,
+                    ..NewContract::default()
+                },
+            )
+            .await,
+            "start_date IS date(start_date)",
+        );
+        assert_rejected(
+            insert_contract(
+                &t.db,
+                user,
+                NewContract {
+                    end_date: Some(bad),
+                    ..NewContract::default()
+                },
+            )
+            .await,
+            "end_date IS date(end_date)",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_contract_cannot_end_before_it_starts() {
+    let (t, user) = with_user().await;
+
+    assert_rejected(
+        insert_contract(
+            &t.db,
+            user,
+            NewContract {
+                end_date: Some("2026-10-31"),
+                ..NewContract::default()
+            },
+        )
+        .await,
+        "end_date >= start_date",
+    );
+
+    insert_contract(
+        &t.db,
+        user,
+        NewContract {
+            end_date: Some("2026-11-01"),
+            ..NewContract::default()
+        },
+    )
+    .await
+    .expect("a contract may end on the day it starts");
+}
+
+#[tokio::test]
+async fn the_factor_is_a_percentage_of_full_time() {
+    let (t, user) = with_user().await;
+
+    for bad in [0, 101, -65] {
+        assert_rejected(
+            insert_contract(
+                &t.db,
+                user,
+                NewContract {
+                    factor: bad,
+                    ..NewContract::default()
+                },
+            )
+            .await,
+            "factor BETWEEN 1 AND 100",
+        );
+    }
+}
+
+#[tokio::test]
+async fn weekly_hours_must_be_the_factor_of_full_time_rounded_half_up() {
+    let (t, user) = with_user().await;
+
+    // 25.025 truncated, or rounded the way a float would round it.
+    assert_rejected(
+        insert_contract(
+            &t.db,
+            user,
+            NewContract {
+                weekly_centihours: 2502,
+                ..NewContract::default()
+            },
+        )
+        .await,
+        "weekly_centihours = (full_time_centihours * factor + 50) / 100",
+    );
+
+    // A different full-time base changes the answer: 65 % of 40 h is 26 h.
+    insert_contract(
+        &t.db,
+        user,
+        NewContract {
+            full_time_centihours: 4000,
+            weekly_centihours: 2600,
+            ..NewContract::default()
+        },
+    )
+    .await
+    .expect("the formula reads the contract's own full-time base");
+}
+
+#[tokio::test]
+async fn vacation_is_checked_only_for_its_range() {
+    let (t, user) = with_user().await;
+
+    assert_rejected(
+        insert_contract(
+            &t.db,
+            user,
+            NewContract {
+                vacation_days: 31,
+                ..NewContract::default()
+            },
+        )
+        .await,
+        "vacation_days BETWEEN 0 AND full_time_vacation_days",
+    );
+
+    // Not the provisional rounding rule: 19 days at 65 % is not what mhr computes, but the
+    // table leaves the rule to the application so that it can change.
+    insert_contract(
+        &t.db,
+        user,
+        NewContract {
+            vacation_days: 19,
+            ..NewContract::default()
+        },
+    )
+    .await
+    .expect("any vacation within the full-time base");
+}
+
+#[tokio::test]
+async fn a_contract_belongs_to_a_registered_user() {
+    let (t, user) = with_user().await;
+
+    assert_rejected(
+        insert_contract(&t.db, user + 1, NewContract::default()).await,
+        "FOREIGN KEY constraint failed",
+    );
+
+    // Deleting a person must not silently delete their contracts.
+    insert_contract(&t.db, user, NewContract::default())
+        .await
+        .expect("contract");
+    let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user)
+        .execute(t.db.pool())
+        .await
+        .map(|_| ());
+    assert_rejected(deleted, "FOREIGN KEY constraint failed");
 }

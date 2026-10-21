@@ -8,6 +8,7 @@ use std::io::{self, BufRead, Write};
 use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use clap::{Args, Parser, Subcommand};
+use mhr::contracts::{self, Centihours, Contract, Contracts, NewContract};
 use mhr::db::config;
 use mhr::time::{Shift, TimeEntries, local_datetime, next_occurrence};
 use mhr::users::{Invalid, NewUser, Users, validate};
@@ -52,6 +53,20 @@ enum Command {
         #[command(subcommand)]
         command: BreakCommand,
     },
+
+    /// Record and list work-time contracts
+    Contract {
+        #[command(subcommand)]
+        command: ContractCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContractCommand {
+    /// Record a new contract
+    Add,
+    /// List every contract, marking those in force today
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Clockout { at } => run_clockout(at).await,
         Command::Shift => run_shift().await,
         Command::Break { command } => run_break(command).await,
+        Command::Contract { command } => run_contract(command).await,
     }
 }
 
@@ -492,6 +508,126 @@ fn summarise(shift: &Shift, now: DateTime<Utc>) -> String {
             humanize(breaks)
         )
     }
+}
+
+async fn run_contract(command: ContractCommand) -> anyhow::Result<()> {
+    let (db, user) = current_context().await?;
+    let contracts = Contracts::new(&db);
+
+    match command {
+        ContractCommand::Add => {
+            let stdin = io::stdin();
+            let new_contract = prompt_for_contract(&mut stdin.lock(), &mut io::stdout())?;
+            let contract = contracts.insert(&user, &new_contract).await?;
+            db.close().await;
+            println!(
+                "\nRecorded contract #{}: {}.",
+                contract.id,
+                terms(&contract)
+            );
+        }
+        ContractCommand::List => {
+            let all = contracts.for_user(&user).await?;
+            db.close().await;
+            print!("{}", list(&all, Local::now().date_naive()));
+        }
+    }
+    Ok(())
+}
+
+fn prompt_for_contract<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+) -> anyhow::Result<NewContract> {
+    let start_date = ask(
+        input,
+        output,
+        "Start date",
+        Some("YYYY-MM-DD"),
+        contracts::validate::start_date,
+    )?;
+    let end_date = ask(
+        input,
+        output,
+        "End date",
+        Some("blank if open-ended"),
+        |s| contracts::validate::end_date(s, start_date),
+    )?;
+    let factor = ask(
+        input,
+        output,
+        "Factor",
+        Some("percent of full time"),
+        contracts::validate::factor,
+    )?;
+    let full_time_hours = ask(
+        input,
+        output,
+        "Full-time hours per week",
+        Some(&format!("default {}", contracts::FULL_TIME_HOURS)),
+        contracts::validate::full_time_hours,
+    )?;
+    let full_time_vacation_days = ask(
+        input,
+        output,
+        "Full-time vacation days per year",
+        Some(&format!("default {}", contracts::FULL_TIME_VACATION_DAYS)),
+        contracts::validate::full_time_vacation_days,
+    )?;
+
+    Ok(NewContract {
+        start_date,
+        end_date,
+        factor,
+        full_time_hours,
+        full_time_vacation_days,
+    })
+}
+
+/// "65 % from 2026-11-01, open-ended: 25.03 h/week, 20 vacation days/year"
+fn terms(contract: &Contract) -> String {
+    let period = match contract.end_date {
+        Some(end) => format!("from {} to {end}", contract.start_date),
+        None => format!("from {}, open-ended", contract.start_date),
+    };
+    format!(
+        "{} % {period}: {} h/week, {} vacation days/year",
+        contract.factor, contract.weekly_hours, contract.vacation_days
+    )
+}
+
+/// Every contract on its own line, those in force on `today` marked, and their hours summed
+/// -- contracts can overlap, so what is owed this week is the total over all of them.
+fn list(all: &[Contract], today: NaiveDate) -> String {
+    if all.is_empty() {
+        return "No contracts recorded.\n".to_string();
+    }
+
+    let mut out = String::new();
+    for contract in all {
+        let marker = if contract.is_active_on(today) {
+            '*'
+        } else {
+            ' '
+        };
+        out.push_str(&format!(
+            "{marker} #{:<3} {}\n",
+            contract.id,
+            terms(contract)
+        ));
+    }
+
+    let active: Vec<_> = all.iter().filter(|c| c.is_active_on(today)).collect();
+    let hours: Centihours = active.iter().map(|c| c.weekly_hours).sum();
+    out.push('\n');
+    match active.len() {
+        0 => out.push_str("No contract is in force today.\n"),
+        1 => out.push_str(&format!("* in force today: {hours} h/week.\n")),
+        n => out.push_str(&format!(
+            "* in force today: {n} contracts, {hours} h/week in all.\n"
+        )),
+    }
+    out
 }
 
 /// Re-render the errors that carry a bare UTC timestamp, so the reader sees their own clock.
@@ -958,5 +1094,109 @@ mod tests {
             err.to_string().contains("Date of birth"),
             "should name the unanswered field: {err}"
         );
+    }
+
+    fn contract_form(answers: &str) -> anyhow::Result<(NewContract, String)> {
+        let mut input = io::Cursor::new(answers.as_bytes().to_vec());
+        let mut output = Vec::new();
+        let contract = prompt_for_contract(&mut input, &mut output)?;
+        Ok((contract, String::from_utf8(output).expect("utf-8")))
+    }
+
+    #[test]
+    fn blank_answers_take_the_full_time_defaults() {
+        let (contract, shown) = contract_form("2026-11-01\n\n65\n\n\n").expect("valid");
+
+        assert_eq!(
+            contract.start_date,
+            NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()
+        );
+        assert_eq!(contract.end_date, None);
+        assert_eq!(contract.factor, 65);
+        assert_eq!(contract.full_time_hours, contracts::FULL_TIME_HOURS);
+        assert_eq!(
+            contract.full_time_vacation_days,
+            contracts::FULL_TIME_VACATION_DAYS
+        );
+        assert!(
+            shown.contains("(default 38.50)"),
+            "default not offered: {shown}"
+        );
+        assert!(
+            shown.contains("(default 30)"),
+            "default not offered: {shown}"
+        );
+    }
+
+    #[test]
+    fn the_contract_form_asks_again_after_a_bad_answer() {
+        let (contract, shown) =
+            contract_form("2026-11-01\n2026-10-01\n2027-10-31\n150\n65 %\n40\n28\n")
+                .expect("eventually valid");
+
+        assert_eq!(
+            contract.end_date,
+            Some(NaiveDate::from_ymd_opt(2027, 10, 31).unwrap())
+        );
+        assert_eq!(contract.factor, 65);
+        assert_eq!(contract.full_time_hours, Centihours(4000));
+        assert_eq!(contract.full_time_vacation_days, 28);
+        assert!(
+            shown.contains("before the contract starts"),
+            "no reason given: {shown}"
+        );
+        assert!(shown.contains("from 1 to 100"), "no reason given: {shown}");
+    }
+
+    fn stored(id: i64, factor: u8, start: (u32, u32), end: Option<(u32, u32)>) -> Contract {
+        let date = |(m, d)| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
+        Contract {
+            id,
+            user_id: 1,
+            start_date: date(start),
+            end_date: end.map(date),
+            factor,
+            full_time_hours: contracts::FULL_TIME_HOURS,
+            weekly_hours: contracts::weekly_hours(contracts::FULL_TIME_HOURS, factor),
+            full_time_vacation_days: 30,
+            vacation_days: contracts::vacation_days(30, factor),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_contract_is_described_with_what_follows_from_its_factor() {
+        assert_eq!(
+            terms(&stored(3, 65, (11, 1), None)),
+            "65 % from 2026-11-01, open-ended: 25.03 h/week, 20 vacation days/year"
+        );
+        assert_eq!(
+            terms(&stored(4, 50, (1, 1), Some((6, 30)))),
+            "50 % from 2026-01-01 to 2026-06-30: 19.25 h/week, 15 vacation days/year"
+        );
+    }
+
+    #[test]
+    fn the_list_marks_and_totals_the_contracts_in_force_today() {
+        let all = [
+            stored(1, 100, (1, 1), Some((6, 30))),
+            stored(2, 65, (7, 1), None),
+            stored(3, 20, (9, 1), Some((12, 31))),
+        ];
+        let shown = list(&all, today());
+
+        let marked: Vec<_> = shown.lines().filter(|l| l.starts_with("* #")).collect();
+        assert_eq!(marked.len(), 2, "{shown}");
+        assert!(marked[0].starts_with("* #2"), "{shown}");
+        assert!(marked[1].starts_with("* #3"), "{shown}");
+        // 25.03 + 7.70: overlapping contracts add up.
+        assert!(
+            shown.contains("2 contracts, 32.73 h/week in all"),
+            "{shown}"
+        );
+
+        assert_eq!(list(&[], today()), "No contracts recorded.\n");
+        assert!(list(&all[..1], today()).contains("No contract is in force today"));
     }
 }

@@ -6,6 +6,7 @@
 //! Data access goes through [`db::Db`], which is deliberately driver-agnostic so the local
 //! SQLite database can be replaced by a database server without touching call sites.
 
+pub mod contracts;
 pub mod db;
 pub mod error;
 pub mod time;

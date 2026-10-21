@@ -22,7 +22,7 @@ pub struct Invalid {
 }
 
 impl Invalid {
-    fn new(field: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(field: &'static str, message: impl Into<String>) -> Self {
         Self {
             field,
             message: message.into(),
@@ -52,30 +52,35 @@ fn required_text(field: &'static str, input: &str) -> Result<String> {
     Ok(value.to_string())
 }
 
-/// Accepts ISO `YYYY-MM-DD` and German `DD.MM.YYYY`; the separator tells them apart, so
-/// neither can be read as the other. The result is stored in ISO form either way.
 pub fn date_of_birth(input: &str, today: NaiveDate) -> Result<NaiveDate> {
     const FIELD: &str = "date of birth";
 
-    let value = input.trim();
-    if value.is_empty() {
-        return Err(Invalid::new(FIELD, "the date of birth cannot be empty"));
-    }
-
-    let date = NaiveDate::parse_from_str(value, ISO_DATE)
-        .or_else(|_| NaiveDate::parse_from_str(value, "%d.%m.%Y"))
-        .map_err(|_| {
-            Invalid::new(
-                FIELD,
-                format!("'{value}' is not a date; use YYYY-MM-DD, for example 1990-05-17"),
-            )
-        })?;
-
+    let date = date(FIELD, input)?;
     if date > today {
         return Err(Invalid::new(FIELD, format!("{date} is in the future")));
     }
 
     Ok(date)
+}
+
+/// A required date, for any field that holds one.
+///
+/// Accepts ISO `YYYY-MM-DD` and German `DD.MM.YYYY`; the separator tells them apart, so
+/// neither can be read as the other. The result is stored in ISO form either way.
+pub fn date(field: &'static str, input: &str) -> Result<NaiveDate> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Err(Invalid::new(field, format!("the {field} cannot be empty")));
+    }
+
+    NaiveDate::parse_from_str(value, ISO_DATE)
+        .or_else(|_| NaiveDate::parse_from_str(value, "%d.%m.%Y"))
+        .map_err(|_| {
+            Invalid::new(
+                field,
+                format!("'{value}' is not a date; use YYYY-MM-DD, for example 1990-05-17"),
+            )
+        })
 }
 
 /// A shape check, not RFC 5322. Stored as typed: the unique index is case-insensitive, so
