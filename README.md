@@ -45,7 +45,6 @@ cargo install --path .
 You only need to do this once:
 
 ```bash
-mhr db migrate      # prepare the place where your data is kept
 mhr register        # enter your name and details
 mhr contract add    # enter your contract
 ```
@@ -111,5 +110,6 @@ The vacation days shown are an estimate, so check your actual contract for the e
 ## Good to know
 
 - **Where is my data?** Run `mhr db info` to see the file. Copy that file to make a backup.
-- **How do I update?** Run `cargo install mhr-cli` again, then `mhr db migrate`.
+- **How do I update?** Run `cargo install mhr-cli` again. If your data needs updating, mhr does it
+  the next time you use it and saves a copy of the old file next to it first.
 - **Need help with a command?** Add `--help`, for example `mhr clockout --help`.

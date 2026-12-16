@@ -1,6 +1,7 @@
 //! The library's error type.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
@@ -17,6 +18,24 @@ pub enum Error {
     /// A schema migration could not be applied.
     #[error("migration error: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
+
+    /// The database is a server with migrations pending, which mhr does not apply unasked.
+    #[error("{count} migration(s) still to apply")]
+    PendingMigrations { count: usize },
+
+    /// The copy made before an update failed, so the update was not attempted.
+    #[error("could not back up the database to {}, so it was not updated: {source}", path.display())]
+    Backup { path: PathBuf, source: sqlx::Error },
+
+    /// An update failed after the database had been backed up.
+    #[error(
+        "updating the database failed: {source}. The previous version is saved as {}",
+        backup.display()
+    )]
+    UpdateFailed {
+        backup: PathBuf,
+        source: sqlx::migrate::MigrateError,
+    },
 
     /// The database location could not be determined or prepared.
     #[error("configuration error: {0}")]

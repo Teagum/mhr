@@ -19,13 +19,13 @@ place that decides who data is recorded for — keep it that way, so login is a 
 ```bash
 cargo build
 cargo clippy --all-targets -- -D warnings    # expected to pass clean
-cargo test                                   # unit tests + tests/schema.rs
+cargo test                                   # unit tests + everything in tests/
 
 cargo test --test schema                     # integration tests only
 cargo test --test schema phone_is_optional   # a single integration test
 cargo test --lib redacts_only_the_password   # a single unit test
 
-cargo run -- db migrate    # apply pending migrations
+cargo run -- db migrate    # apply pending migrations; only needed by hand for a server
 cargo run -- db info       # resolved database target + migration state
 cargo run -- register      # interactive; answers can be piped in for a quick check
 cargo run -- clockin       # also: clockout, break start, break end, shift
@@ -63,7 +63,15 @@ sites. Module code takes `Db` and runs queries on `db.pool()`.
 created separately by `prepare_location`.
 
 Migrations in `migrations/` are embedded at compile time via `sqlx::migrate!`. `Db::connect`
-deliberately does *not* auto-migrate; `mhr db migrate` is an explicit step.
+deliberately does *not* migrate. Commands that use data go through `ensure_migrated` in
+`src/main.rs`, which calls `Db::make_ready` (`src/db/setup.rs`): it creates the schema in a
+new SQLite database, backs up and updates one with migrations pending, and refuses on a
+server. `mhr db migrate` calls `Db::update`, which does the same but also migrates a server,
+without a backup. `mhr db info` never migrates.
+
+"New" means no migration applied, not that the file is missing, and a new database gets no
+backup. Otherwise: no backup, no migration. Backups are made with `VACUUM INTO` next to the
+database, and mhr never deletes or overwrites one.
 
 `src/users/` is the pattern for a module: domain types, a `validate` submodule of per-field
 validators returning messages meant to be shown to a person, and a `Users` repository over
@@ -77,7 +85,8 @@ unit-tested against a `Cursor` rather than a terminal.
 
 Add `src/<module>/` shaped like `src/users/`, export it from `src/lib.rs`, and add one
 variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbered file in
-`migrations/`. A command that writes should call `ensure_migrated` before prompting.
+`migrations/`. Every command that uses data, not only one that writes, calls
+`ensure_migrated` first, before any prompting.
 
 ## Constraints that are easy to violate
 

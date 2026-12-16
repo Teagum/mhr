@@ -9,7 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use mhr::contracts::{self, Centihours, Contract, Contracts, NewContract};
-use mhr::db::config;
+use mhr::db::{Update, config};
 use mhr::stats::{self, Week, WeeklyStats};
 use mhr::time::{Shift, TimeEntries, local_datetime, next_occurrence};
 use mhr::users::{Invalid, NewUser, Users, validate};
@@ -200,7 +200,10 @@ async fn run_db(command: DbCommand) -> anyhow::Result<()> {
             if pending.is_empty() {
                 println!("Already up to date: {}", config::describe(&url));
             } else {
-                db.migrate().await.context("applying migrations")?;
+                let update = db.update(Utc::now()).await.context("applying migrations")?;
+                if let Some(notice) = update_notice(&update) {
+                    eprintln!("{notice}");
+                }
                 println!("Migrated {}:", config::describe(&url));
                 for m in &pending {
                     println!("  applied {:04} {}", m.version, m.description);
@@ -249,21 +252,35 @@ async fn run_register() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuse to prompt for six fields when the write could not land anyway.
+/// Create or update the database before a command uses it, saying so if a copy was saved.
+///
+/// Comes before any prompting: on a server it refuses instead, and nobody should fill in a
+/// form whose answers cannot be stored.
 async fn ensure_migrated(db: &Db, url: &str) -> anyhow::Result<()> {
-    let pending = db
-        .migration_status()
-        .await?
-        .into_iter()
-        .filter(|m| !m.applied)
-        .count();
-
-    anyhow::ensure!(
-        pending == 0,
-        "{} has {pending} migration(s) still to apply. Run `mhr db migrate` first.",
-        config::describe(url),
-    );
+    let update = match db.make_ready(Utc::now()).await {
+        Err(Error::PendingMigrations { count }) => anyhow::bail!(
+            "{} has {count} migration(s) still to apply. Run `mhr db migrate` first.",
+            config::describe(url),
+        ),
+        result => result?,
+    };
+    if let Some(notice) = update_notice(&update) {
+        eprintln!("{notice}");
+    }
     Ok(())
+}
+
+/// What to tell the user about an update: only where the copy of their data is.
+fn update_notice(update: &Update) -> Option<String> {
+    match update {
+        Update::Updated {
+            backup: Some(backup),
+        } => Some(format!(
+            "Updated the database. The previous version is saved as {}.",
+            backup.display()
+        )),
+        Update::None | Update::Created | Update::Updated { backup: None } => None,
+    }
 }
 
 fn prompt_for_user<R: BufRead, W: Write>(
@@ -873,6 +890,23 @@ mod tests {
         let mut output = Vec::new();
         let user = prompt_for_user(&mut input, &mut output, today())?;
         Ok((user, String::from_utf8(output).expect("utf-8")))
+    }
+
+    #[test]
+    fn only_an_update_with_a_backup_is_announced() {
+        assert_eq!(update_notice(&Update::None), None);
+        assert_eq!(update_notice(&Update::Created), None);
+        assert_eq!(update_notice(&Update::Updated { backup: None }), None);
+        assert_eq!(
+            update_notice(&Update::Updated {
+                backup: Some("/data/mhr-20261216T122033Z.db.bak".into())
+            })
+            .as_deref(),
+            Some(
+                "Updated the database. The previous version is saved as \
+                 /data/mhr-20261216T122033Z.db.bak."
+            )
+        );
     }
 
     #[test]
