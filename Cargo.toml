@@ -1,7 +1,21 @@
 [package]
-name = "mhr"
+name = "mhr-cli" # `mhr` is taken on crates.io; the library and the command keep that name
 version = "0.1.0"
 edition = "2024"
+description = "Track your working hours from the command line and compare them with your contract"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Teagum/mhr"
+readme = "README.md"
+keywords = ["time-tracking", "cli", "work", "hours"]
+categories = ["command-line-utilities"]
+exclude = ["CLAUDE.md"]
+
+[lib]
+name = "mhr"
+
+[[bin]]
+name = "mhr"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
