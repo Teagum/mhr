@@ -1,6 +1,8 @@
 //! Bringing a database up to date: creating the schema in a new one, and updating one that
 //! already holds data, after saving a copy of it.
 
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -81,7 +83,11 @@ impl Db {
         }
 
         let path = backup_path(Path::new(&file), now);
-        // Consistent even while another mhr is writing, and fails if the target is taken.
+        if let Err(e) = reserve(&path, Path::new(&file)) {
+            let source = e.into();
+            return Err(Error::Backup { path, source });
+        }
+        // Consistent even while another mhr is writing. SQLite fills the empty file.
         match sqlx::query("VACUUM INTO $1")
             .bind(path.to_string_lossy().into_owned())
             .execute(&self.pool)
@@ -91,6 +97,14 @@ impl Db {
             Err(source) => Err(Error::Backup { path, source }),
         }
     }
+}
+
+/// Create an empty `backup` that is as private as `database`, failing if the name is taken.
+///
+/// Left to itself SQLite would create the file readable by whoever the umask allows.
+fn reserve(backup: &Path, database: &Path) -> io::Result<()> {
+    let permissions = fs::metadata(database)?.permissions();
+    File::create_new(backup)?.set_permissions(permissions)
 }
 
 /// `mhr.db` becomes `mhr-20261216T122033Z.db.bak` in the same folder.
@@ -107,8 +121,6 @@ fn backup_path(database: &Path, now: DateTime<Utc>) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -240,6 +252,26 @@ mod tests {
         let open_shift = [("Max".to_string(), "2026-12-16T08:00:00Z".to_string(), None)];
         assert_eq!(shifts(&db).await, open_shift);
         assert_eq!(shifts(&saved).await, open_shift);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backup_is_as_private_as_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, path, db) = open().await;
+        db.migrate().await.unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        db.make_ready_from(&migrator_with(EXTRA).await, now())
+            .await
+            .unwrap();
+
+        let mode = fs::metadata(expected_backup(&path))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     #[tokio::test]
