@@ -1,107 +1,115 @@
-# mhr
+# mhr-cli
 
-A modular human resource system, driven from the command line.
-
-## The idea
-
-`mhr` is built as a set of independent modules rather than one monolithic application. Each
-functional area of HR work — registering people, and whatever follows — is a module in a
-library crate, surfaced as a single subcommand:
+Track your working hours from the command line, and see how they compare with what your
+contract asks for. The package is called `mhr-cli`; the command you type is `mhr`.
 
 ```
-mhr <module> [options]
+$ mhr clockin
+Clocked in at 08:30.
+
+$ mhr clockout
+Clocked out at 16:30.
+Worked 7h 15m (45m break).
 ```
 
-Two structural decisions shape everything else:
+With mhr you can:
 
-**All logic lives in a library.** The `mhr` binary is a thin terminal front end that parses
-arguments, prompts, and prints. Anything that could be reused by a different front end —
-a web service, a scheduled job — belongs in the library, not the CLI.
+- clock in and out, and record your breaks
+- add times you forgot to record
+- keep your work contracts, full-time or part-time, in one place
+- see each week whether you worked more or less than agreed
 
-**The database is an implementation detail.** Data is stored in a local SQLite file today,
-but every module reaches it through a driver-agnostic connection layer. Moving to a database
-server later is a matter of the connection URL and a set of migrations for that dialect,
-rather than a rewrite of every query site.
+mhr is at an early stage and currently works for **one person per installation**.
+Your data stays in a file on your own computer.
 
-## Status
+## Install
 
-Early. Four modules work end to end:
+Both options need [Rust](https://rustup.rs), and both give you the `mhr` command.
 
-- **`mhr register`** — prompts for first name, surname, date of birth, personnel number,
-  email address and phone number, and writes a row to the `users` table. The phone number is
-  optional; every other field is required. Each answer is checked as it is given, so a typo
-  costs one line rather than the whole form.
-- **`mhr clockin` / `mhr clockout`**, with `mhr break start` / `mhr break end` — records
-  shifts and the breaks taken during them, and reports the time actually worked. If you
-  forgot, `-t 08:15` records that time instead of now, on every one of them. Clocking in,
-  it means today; otherwise it means the first 08:15 after the shift or break began, so a
-  shift left running overnight is closed on the day it really ended (`clockout -t 17:00`).
-  Times that would put shifts or breaks out of order are refused, and so is recording *now*
-  against a shift or break that began more than a day ago.
-  **`mhr shift`** shows the shift in progress: when it started, the breaks so far, and how
-  long you have been on it.
-- **`mhr contract add` / `mhr contract list`** — records work-time contracts: start date,
-  optional end date, and a part-time factor in percent of full time (38.5 hours a week by
-  default). The weekly hours follow from the factor, rounded half up to the hundredth — 65 %
-  is 25.03 h — and so does the vacation, provisionally rounded up to whole days. A person may
-  hold several contracts at once; `list` marks those in force today and totals their hours.
-- **`mhr stats`** — how a week went: time worked against what the contracts owe, mean
-  worked and break time per day worked, and the earliest and latest clock-in and clock-out.
-  A contract in force for only part of the week owes its share of the workdays (three
-  fifths if it starts on a Wednesday). A shift counts in the week it started, and one still
-  running counts up to now. `--ago 1` shows last week. `-w` is the default scope; `-m`
-  (monthly) and `-d` (daily) are reserved but not built yet.
-
-Underneath them sit the library/binary split, the portable database layer, versioned embedded
-migrations, and the `users`, `time_entries`, `breaks` and `contracts` tables.
-
-There is no login yet. mhr assumes **one registered user** and records everything against
-them; if a second person is registered, the commands stop rather than guess. That assumption
-lives in exactly one function, so adding authentication later is a local change.
-
-## Getting started
-
-Requires a Rust toolchain (edition 2024). SQLite is bundled, so there is no system library to
-install.
+**With cargo (recommended):**
 
 ```bash
-cargo build
-cargo run -- db migrate    # create the database and apply the schema
-cargo run -- register      # register a person
-cargo run -- clockin       # start a shift (or `-t 08:15` if you forgot earlier)
-cargo run -- break start   # ...and pause it
-cargo run -- break end
-cargo run -- shift         # where the current shift stands
-cargo run -- clockout      # Worked 7h 15m (45m break).
-cargo run -- contract add  # record a work-time contract
-cargo run -- contract list # every contract, those in force today marked
-cargo run -- stats         # this week against the contracts (`--ago 1`: last week)
-cargo run -- db info       # show where the database lives and its migration state
+cargo install mhr-cli
 ```
 
-Dates may be entered as `1990-05-17` or `17.05.1990`; both are stored in ISO form. Leave the
-phone number blank if there isn't one. `--time` takes a 24-hour `HH:MM` in your local
-timezone and only accepts a time that has already passed.
+**From source:**
 
-## Configuration
+```bash
+git clone https://github.com/Teagum/mhr.git
+cd mhr
+cargo install --path .
+```
 
-The database location is resolved in one step:
+## Set up
 
-| | |
+You only need to do this once:
+
+```bash
+mhr db migrate      # prepare the place where your data is kept
+mhr register        # enter your name and details
+mhr contract add    # enter your contract
+```
+
+`register` and `contract add` ask one question at a time. If an answer isn't valid, you are
+asked again for that answer only. You can type dates as `1990-05-17` or `17.05.1990`.
+
+For the contract, enter your hours as a percentage of full time, such as `100` or `65`. mhr
+works out your weekly hours from that. Full time is 38.5 hours a week unless you enter
+something else.
+
+## Every day
+
+| When you… | Run |
 |---|---|
-| `MHR_DATABASE_URL` | Used verbatim when set. This is the switch that points `mhr` at a server, e.g. `postgres://mhr@db.internal/mhr`. |
-| Default | `$XDG_DATA_HOME/mhr/mhr.db`, falling back to `~/.local/share/mhr/mhr.db`. |
+| start work | `mhr clockin` |
+| go on a break | `mhr break start` |
+| come back | `mhr break end` |
+| finish work | `mhr clockout` |
+| want to know how long you've been working | `mhr shift` |
 
-Migrations are embedded in the binary and applied only by `mhr db migrate` — connecting never
-migrates on its own, so a schema change is always a deliberate, visible step.
+### Forgot to clock in or out?
 
-## Development
+Add the actual time with `-t`, in 24-hour format:
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+mhr clockin -t 08:15
+mhr clockout -t 17:00
 ```
 
-The schema is covered by behavioural tests in `tests/schema.rs`, each against a throwaway
-database in a temporary directory. Notes on the conventions and the sharper edges of the
-SQLite/sqlx combination are in `CLAUDE.md`.
+This works for breaks too. If you forgot to clock out yesterday, `mhr clockout -t 17:00` today
+still ends the shift at 17:00 yesterday. The time has to be in the past.
+
+## Your week
+
+`mhr stats` shows the current week. Add `--ago 1` for last week, `--ago 2` for the week before,
+and so on.
+
+```
+$ mhr stats --ago 1
+Week 50 of 2026 (Mon 7 Dec - Sun 13 Dec 2026).
+
+Worked       25h 45m on 4 days (4 shifts)
+Contracts    #1    65 %  25.03 h/week  5/5 days  25.03 h
+Target       25.03 h
+Difference   +43m
+
+Mean per day 6h 26m worked, 37m break
+Clock-in     earliest 08:00 (Wed), latest 08:30 (Tue)
+Clock-out    earliest 14:45 (Thu), latest 16:15 (Mon)
+```
+
+**Target** is what your contract asks for, and **Difference** is how far above or below it you
+are. Monthly and daily reports aren't available yet.
+
+## Your contracts
+
+`mhr contract list` shows all your contracts and marks the current ones with `*`. If you have
+more than one job, add a contract for each and mhr adds up the hours.
+
+The vacation days shown are an estimate, so check your actual contract for the exact number.
+
+## Good to know
+
+- **Where is my data?** Run `mhr db info` to see the file. Copy that file to make a backup.
+- **How do I update?** Run `cargo install mhr-cli` again, then `mhr db migrate`.
+- **Need help with a command?** Add `--help`, for example `mhr clockout --help`.
