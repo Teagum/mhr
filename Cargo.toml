@@ -8,7 +8,7 @@ repository = "https://github.com/Teagum/mhr"
 readme = "README.md"
 keywords = ["time-tracking", "cli", "work", "hours"]
 categories = ["command-line-utilities"]
-exclude = ["CLAUDE.md"]
+exclude = ["CLAUDE.md", "docs/"]
 
 [lib]
 name = "mhr"
