@@ -13,6 +13,9 @@
 //!   and timestamps travel as ISO-8601 text and are converted in Rust.
 
 pub mod config;
+mod setup;
+
+pub use setup::Update;
 
 use std::collections::HashSet;
 
@@ -37,12 +40,14 @@ pub struct MigrationStatus {
 #[derive(Debug, Clone)]
 pub struct Db {
     pool: AnyPool,
+    /// Whether this is a SQLite database, which mhr may update on its own, or a server.
+    sqlite: bool,
 }
 
 impl Db {
     /// Connect to `url`, creating the SQLite file and its directory if needed.
     ///
-    /// Does not apply migrations; call [`Db::migrate`] for that.
+    /// Does not apply migrations; call [`Db::make_ready`] or [`Db::update`] for that.
     pub async fn connect(url: &str) -> Result<Self> {
         // `AnyPool` panics unless the compiled-in drivers were installed first. The
         // function guards itself with a `Once`, so calling it per connection is fine.
@@ -50,7 +55,8 @@ impl Db {
         config::prepare_location(url)?;
 
         let mut options = AnyPoolOptions::new();
-        if config::is_sqlite(url) {
+        let sqlite = config::is_sqlite(url);
+        if sqlite {
             // SQLite serialises writers, so extra connections buy nothing and invite
             // `database is locked`. It is also what makes `sqlite://:memory:` usable,
             // since each new connection would otherwise get its own empty database.
@@ -59,6 +65,7 @@ impl Db {
 
         Ok(Self {
             pool: options.connect(url).await?,
+            sqlite,
         })
     }
 
@@ -67,7 +74,9 @@ impl Db {
         Self::connect(&config::resolve_url()?).await
     }
 
-    /// Apply every migration that has not run yet. Idempotent.
+    /// Apply every migration that has not run yet, without a backup. Idempotent.
+    ///
+    /// For a database that may hold data, use [`Db::update`].
     pub async fn migrate(&self) -> Result<()> {
         MIGRATOR.run(&self.pool).await?;
         Ok(())
@@ -91,14 +100,26 @@ impl Db {
     /// Read with plain SQL rather than sqlx's `Migrate` trait, whose method signatures move
     /// between releases. `_sqlx_migrations` is sqlx's own bookkeeping table.
     async fn applied_versions(&self) -> Result<HashSet<i64>> {
+        // The table only exists once something has been migrated. On SQLite that can be asked,
+        // so that a locked or damaged database is not taken for a new one.
+        if self.sqlite {
+            let tables: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM sqlite_master WHERE name = '_sqlx_migrations'",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+            if tables == 0 {
+                return Ok(HashSet::new());
+            }
+        }
+
         let result =
             sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success")
                 .fetch_all(&self.pool)
                 .await;
         match result {
             Ok(versions) => Ok(versions.into_iter().collect()),
-            // The table only exists once something has been migrated.
-            Err(sqlx::Error::Database(_)) => Ok(HashSet::new()),
+            Err(sqlx::Error::Database(_)) if !self.sqlite => Ok(HashSet::new()),
             Err(e) => Err(e.into()),
         }
     }
