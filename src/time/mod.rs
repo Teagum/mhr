@@ -9,8 +9,7 @@
 //! that its time does not precede what it has to follow -- a shift starts no earlier than
 //! the last one ended, a break lies inside its shift and after the previous break, and
 //! nothing closes before it opened. When every time was "now" most of this held by
-//! construction; `--time` made it something that has to be checked, and the migration's
-//! comment saying otherwise predates that and cannot be edited (sqlx checksums the file).
+//! construction; `--time` made it something that has to be checked.
 
 use chrono::{DateTime, MappedLocalTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Timelike, Utc};
 use sqlx::Row;
