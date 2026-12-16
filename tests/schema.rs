@@ -96,7 +96,7 @@ async fn migrate_creates_the_schema_and_is_idempotent() {
         "everything applied: {after:?}"
     );
     assert_eq!(after[0].version, 1);
-    assert_eq!(after[0].description, "create users");
+    assert_eq!(after[0].description, "initial schema");
 }
 
 #[tokio::test]

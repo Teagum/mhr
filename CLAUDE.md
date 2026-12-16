@@ -103,16 +103,16 @@ variant to the `Command` enum in `src/main.rs`. Schema changes are a new numbere
   `char(32,9,10,13)` (space, tab, LF, CR), or tab- and newline-only values pass blank guards.
 - `STRICT` does not reject an integer in a TEXT column — that converts losslessly to text. It
   does reject a BLOB there.
-- sqlx checksums applied migrations. Once a migration has run against any database you care
-  about, add a new file rather than editing it.
+- sqlx checksums applied migrations, comments included. Once a migration has run against any
+  database you care about, add a new file rather than editing it.
+  `0001_initial_schema.sql` merges the three migrations that existed before the first
+  release; once mhr is published, do not merge or edit migrations again.
 - A CHECK cannot reference another table, and a trigger would not survive the move to
   Postgres, so cross-row ordering is checked by the repository on every write: shifts do not
   overlap, a break lies inside its shift and after the previous one, nothing closes before
   it opened. Each boundary is a `not_before` call that fails with `Error::TooEarly`, naming
   the `Boundary` crossed. Do not rely on "it holds by construction" for a new invariant —
   that was true of breaks only while every time was *now*, and `--time` quietly ended it.
-  The `0002` migration's comment still says "by construction"; it cannot be corrected
-  because sqlx checksums the whole file, comments included.
 
 ## Schema conventions
 
